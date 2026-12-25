@@ -80,6 +80,11 @@ All notable changes are documented here, following
   those runs — the mount was only ever required at the literal `/input`. Now
   optional, matching godaemonhunter; only `/output` stays required. No behaviour
   change — the tool never enforced the flag itself.
+- **`scripts/go-conform.sh` could skip the `go generate` drift check.** It tested for a directive
+  with a pipe that ended in `grep -q`, which under `pipefail` is a race: a module with a directive
+  could be taken for one without. The files are listed first now and the list is tested.
+  `scripts/structlint.sh` reads `go.mod`'s JSON from a here-string for the same reason. shellcheck
+  0.12 reports both, and the weekly pin raise brings that version.
 
 ### Security
 
