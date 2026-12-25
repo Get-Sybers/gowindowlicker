@@ -25,13 +25,13 @@ is one item.
 ## Env
 
 | Variable | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `GOEVTX_INPUT_DIR` | `/input` | evidence tree, recursed |
 | `GOEVTX_OUT_DIR` | `/output` | output root, one folder per log |
 | `GOEVTX_WORK_DIR` | `/work` | scratch (writable tmpfs); goevtx needs none but honours it |
 | `GOEVTX_FORCE` | `0` | `1/true/yes/on`: rerun items that already have valid output |
 | `GOEVTX_FORMAT` | `json` | record format; `json` (JSONL) is the only format |
-| `GOEVTX_LOG_LEVEL` | `info` | `error|warn|info|debug`, stderr only |
+| `GOEVTX_LOG_LEVEL` | `info` | `error\|warn\|info\|debug`, stderr only |
 
 ## Output
 
@@ -49,7 +49,7 @@ on a config error. Progress and errors go to stderr.
 ## Exit codes
 
 | Code | Status | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | 0 | `ok` | every item processed, or already up to date |
 | 1 | `nothing` | no event log found, or every item failed |
 | 2 | `config_error` | bad variable, missing or unreadable input, unwritable output |

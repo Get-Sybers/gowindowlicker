@@ -30,14 +30,14 @@ signature is one item.
 ## Env
 
 | Variable | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `GOSBE_INPUT_DIR` | `/input` | evidence tree, recursed |
 | `GOSBE_OUT_DIR` | `/output` | output root, one folder per hive |
 | `GOSBE_WORK_DIR` | `/work` | writable tmpfs for the recovered copy during `.LOG` replay |
 | `GOSBE_FORCE` | `0` | `1/true/yes/on`: rerun items that already have valid output |
 | `GOSBE_FORMAT` | `json` | record format; `json` (JSONL) is the only format |
 | `GOSBE_REPLAY` | `1` | `1/true/yes/on`: replay `.LOG1`/`.LOG2` found beside a hive |
-| `GOSBE_LOG_LEVEL` | `info` | `error|warn|info|debug`, stderr only |
+| `GOSBE_LOG_LEVEL` | `info` | `error\|warn\|info\|debug`, stderr only |
 
 ## Output
 
@@ -55,7 +55,7 @@ on a config error. Progress and errors go to stderr.
 ## Exit codes
 
 | Code | Status | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | 0 | `ok` | every item processed, or already up to date |
 | 1 | `nothing` | no per-user hive found, or every item failed |
 | 2 | `config_error` | bad variable, missing or unreadable input, unwritable output |

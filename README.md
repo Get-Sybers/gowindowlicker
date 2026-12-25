@@ -15,12 +15,12 @@ JSON summary line.
 
 ## The sub-tool is the parameter
 
-```
-gowindowlicker                     every parser (the default sweep)
-gowindowlicker live                every parser over the LIVE Windows host
-gowindowlicker <subtool>           one parser's env-driven batch mode, under
-                                   its canonical <SUBTOOL>_* block
-gowindowlicker <subtool> <args>    that parser's argv debug pass-through
+```text
+gowindowlicker                      every parser (the default sweep)
+gowindowlicker live                 every parser over the LIVE Windows host
+gowindowlicker <subtool>            one parser's env-driven batch mode, under
+                                    its canonical <SUBTOOL>_* block
+gowindowlicker <subtool> <args>     that parser's argv debug pass-through
 gowindowlicker --version | --print-contract
 ```
 
@@ -36,7 +36,7 @@ documenting what it parses, its `<SUBTOOL>_*` env block and its record
 shapes:
 
 | Sub-tool | Parses |
-|---|---|
+| --- | --- |
 | [`goprefetch`](prefetch/README.md) | Windows Prefetch: XP→Win11 `.pf`, MAM decompression in pure Go |
 | [`goese`](ese/README.md) | ESE databases: SRUM `SRUDB.dat` (IdMap/SID enrichment) and SUM `Current.mdb` |
 | [`gorb`](rb/README.md) | Recycle Bin `$I` records, v1 + v2 |
@@ -106,11 +106,11 @@ How it works, and why it is sound for live response:
 ## Env (the sweep)
 
 | Variable | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `GOWINDOWLICKER_INPUT_DIR` | `/input` | evidence tree, recursed read-only, shared by every sub-run |
 | `GOWINDOWLICKER_OUT_DIR` | `/output` | output root: one `<subtool>/` directory per parser, each holding one `<asset-id>.jsonl` per evidence asset |
 | `GOWINDOWLICKER_WORK_DIR` | `/work` | scratch (writable tmpfs), shared by every sub-run; a disk image's artefact sets are pulled here while its parsers run — bind a disk-backed directory for large images |
-| `GOWINDOWLICKER_IMAGE` | *(empty)* | run **on a disk image**: its path relative to `INPUT_DIR` (E01/Ex01, raw, VMDK, VHDX, VHD, QCOW2, VDI, DMG (.dmg), sparseimage (.sparseimage)). The baked-in [gomount](../gomount) pulls every parser's artefact set (`windows-core`) out of the OS volume into `WORK_DIR`, the parsers run over that, records land flat at `<OUT_DIR>/<subtool>/<asset-id>.jsonl` — one file per (parser, asset), the per-artefact source path in each row's `Origin.Path` — the scratch goes, nothing is exported. The asset id is the strongest gomount-manifest identifier (`disk_serial`, else `volume_guid`, else `image_sha256`), falling back to the image item name. Empty = the loose tree itself plus every image directly under it. A sub-tool run reads `<SUBTOOL>_IMAGE` and writes `<OUT_DIR>/<asset-id>.jsonl` |
+| `GOWINDOWLICKER_IMAGE` | *(empty)* | run **on a disk image**: its path relative to `INPUT_DIR` (E01/Ex01, raw, VMDK, VHDX, VHD, QCOW2, VDI, DMG (.dmg), sparseimage (.sparseimage)). The baked-in [gomount](https://github.com/Get-Sybers/gomount) pulls every parser's artefact set (`windows-core`) out of the OS volume into `WORK_DIR`, the parsers run over that, records land flat at `<OUT_DIR>/<subtool>/<asset-id>.jsonl` — one file per (parser, asset), the per-artefact source path in each row's `Origin.Path` — the scratch goes, nothing is exported. The asset id is the strongest gomount-manifest identifier (`disk_serial`, else `volume_guid`, else `image_sha256`), falling back to the image item name. Empty = the loose tree itself plus every image directly under it. A sub-tool run reads `<SUBTOOL>_IMAGE` and writes `<OUT_DIR>/<asset-id>.jsonl` |
 | `GOWINDOWLICKER_LIVE` | *(empty)* | run **on the live Windows host** (see [Running on the live system](#running-on-the-live-system)). `1/true/yes/on`/`auto` take the system drive; a letter (`C` / `C:`) names a volume. Every parser's artefact set (`windows-core`) is pulled off the raw NTFS volume into `WORK_DIR`, the parsers run over that, records land flat at `<OUT_DIR>/<subtool>/<asset-id>.jsonl` (a live run has no manifest, so the asset id is the live host directory name), the scratch goes. **Windows only, Administrator required**; mutually exclusive with `GOWINDOWLICKER_IMAGE`. A sub-tool run reads `<SUBTOOL>_LIVE` and writes `<OUT_DIR>/<asset-id>.jsonl` |
 | `GOWINDOWLICKER_FORCE` | `0` | `1/true/yes/on`: rerun items that already have valid output, in every sub-run |
 | `GOWINDOWLICKER_LOG_LEVEL` | `info` | `error\|warn\|info\|debug`, stderr only, applied to every sub-run |
@@ -129,7 +129,7 @@ JSONL-only), and `GORE_BATCH` keeps selecting gore's `.reb` definition
 The sweep (bare or `lick`) writes one flat file per (parser, evidence asset)
 under `GOWINDOWLICKER_OUT_DIR`:
 
-```
+```text
 <OUT_DIR>/<subtool>/<asset-id>.jsonl   per parser — all of that parser's records for one asset
 ```
 
@@ -153,7 +153,7 @@ and writes as its own README declares.
 ## Exit codes
 
 | Code | Meaning |
-|---|---|
+| --- | --- |
 | 0 | success — every sub-run succeeded (or was already up-to-date) |
 | 1 | nothing produced — no sub-run found anything to parse |
 | 2 | config error — any sub-run hit a bad variable / missing input / unwritable output |

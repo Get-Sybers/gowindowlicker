@@ -7,6 +7,7 @@ All notable changes are documented here, following
 ## [Unreleased]
 
 ### Added
+
 - Evidence-asset identity on every JSONL row (the frozen gopinfo↔gomount Origin
   field contract). Each of the twelve parsers now stamps an `Origin` —
   `Image`/`Volume`/`FSUUID`/`Label`/`Path` plus the asset keys `ImageSHA256`,
@@ -30,8 +31,11 @@ All notable changes are documented here, following
 - Repository hygiene: `.editorconfig`, `.gitattributes`, `.shellcheckrc`,
   Dependabot (actions and Go modules, weekly, grouped), `CODEOWNERS`, a
   security policy and a pull-request template.
+- **MIT licence.** `LICENSE` (MIT, Copyright (c) 2026 Get-Sybers), the same text as gopinfo's and
+  gomount's. BalrogsGate's lint tier requires the file.
 
 ### Changed
+
 - **Flat lane output — one record file per (sub-tool, evidence asset).** The
   sweep, the single-sub-tool image/live runs and the plain batch run now write
   `<OUT_DIR>/<subtool>/<asset-id>.jsonl` instead of the runtime's
@@ -50,8 +54,14 @@ All notable changes are documented here, following
   `gomount materialise --manifest --hash` (and always stages the SOFTWARE hive),
   so the manifest the Origin join reads is written and the host MachineGuid is
   available; run against gomount v0.4.0.
+- **CI is a caller of BalrogsGate.** `.github/workflows/ci.yml` calls BalrogsGate's reusable
+  workflows at a pinned release: the lint and docs tiers, the Go gate (structure, gofmt, vet, tidy,
+  golangci-lint, build and test on two platforms, a build for `windows/amd64`, the `go generate` check, govulncheck),
+  the verdict behind `all_green`. `make conform` stays as the gate on a developer's
+  machine. The configuration the lint and docs tiers read is new under `.github/`.
 
 ### Fixed
+
 - The findings the new lint gate surfaced, none of which changes behaviour:
   the tar readers no longer test for the deprecated `tar.TypeRegA` (the Go
   reader has normalised it to `TypeReg` since 1.11); `errors.Is` for the
@@ -66,6 +76,14 @@ All notable changes are documented here, following
   those runs — the mount was only ever required at the literal `/input`. Now
   optional, matching godaemonhunter; only `/output` stays required. No behaviour
   change — the tool never enforced the flag itself.
+
+### Security
+
+- **The `go` directive is 1.27.5.** Go 1.27.1's standard library carries seven vulnerabilities that
+  this module reaches, in `net/http`, its HTTP/2 code and `encoding/json` (GO-2026-6603,
+  GO-2026-6611, GO-2026-6613, GO-2026-6617, GO-2026-6859, GO-2026-7038 and GO-2026-7052). Go 1.27.5
+  has every fix. The vulnerability job that was here ran on the newest Go whatever `go.mod` named,
+  so it never saw this. BalrogsGate's Go gate checks with the Go that `go.mod` names.
 
 ## [0.2.1] - 2026-10-03
 

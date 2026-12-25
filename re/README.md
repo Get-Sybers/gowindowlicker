@@ -31,7 +31,7 @@ for that hive.
 ## Env
 
 | Variable | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `GORE_INPUT_DIR` | `/input` | evidence tree, recursed |
 | `GORE_OUT_DIR` | `/output` | output root, one folder per hive |
 | `GORE_WORK_DIR` | `/work` | writable tmpfs for the recovered copy during `.LOG` replay |
@@ -39,7 +39,7 @@ for that hive.
 | `GORE_FORMAT` | `json` | record format: `json` (JSONL) or `csv` |
 | `GORE_BATCH` | `/batch/default.reb` | the `.reb` batch definition to extract |
 | `GORE_REPLAY` | `1` | `1/true/yes/on`: replay `.LOG1`/`.LOG2` found beside a hive |
-| `GORE_LOG_LEVEL` | `info` | `error|warn|info|debug`, stderr only |
+| `GORE_LOG_LEVEL` | `info` | `error\|warn\|info\|debug`, stderr only |
 
 ## Output
 
@@ -57,7 +57,7 @@ on a config error. Progress and errors go to stderr.
 ## Exit codes
 
 | Code | Status | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | 0 | `ok` | every item processed, or already up to date |
 | 1 | `nothing` | no registry hive found, or every item failed |
 | 2 | `config_error` | bad variable, unreadable batch file, missing or unreadable input, unwritable output |

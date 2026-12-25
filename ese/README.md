@@ -24,14 +24,14 @@ every `SRUDB.dat` and every `*.mdb` directly under a `SUM/` directory
 ## Env
 
 | Variable | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `GOESE_INPUT_DIR` | `/input` | evidence tree, recursed |
 | `GOESE_OUT_DIR` | `/output` | output root, one folder per database |
 | `GOESE_WORK_DIR` | `/work` | scratch (writable tmpfs); goese needs none but honours it |
 | `GOESE_FORCE` | `0` | `1/true/yes/on`: rerun items that already have valid output |
 | `GOESE_FORMAT` | `json` | format of the per-table files and the index: `json` (JSONL) or `csv` |
 | `GOESE_TABLES` | *(empty)* | comma-separated tables to dump (name, SRUM alias or GUID); empty = every non-`MSys` table; a table absent from a database is noted and skipped |
-| `GOESE_LOG_LEVEL` | `info` | `error|warn|info|debug`, stderr only |
+| `GOESE_LOG_LEVEL` | `info` | `error\|warn\|info\|debug`, stderr only |
 
 ## Output
 
@@ -53,7 +53,7 @@ stderr.
 ## Exit codes
 
 | Code | Status | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | 0 | `ok` | every item processed, or already up to date |
 | 1 | `nothing` | no SRUM or SUM database found, or every item failed |
 | 2 | `config_error` | bad variable, missing or unreadable input, unwritable output |
