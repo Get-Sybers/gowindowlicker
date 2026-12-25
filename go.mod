@@ -7,9 +7,9 @@ require (
 	github.com/Velocidex/ordereddict v0.0.0-20250821063524-02dc06e46238
 	github.com/parsiya/golnk v0.0.0-20260401090434-89c3c681a14a
 	github.com/richardlehane/mscfb v1.0.10
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	gopkg.in/yaml.v3 v3.0.1
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 	www.velocidex.com/golang/evtx v0.2.0
 	www.velocidex.com/golang/go-ese v0.2.0
 	www.velocidex.com/golang/go-ntfs v0.2.1
