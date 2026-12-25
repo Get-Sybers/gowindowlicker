@@ -21,13 +21,13 @@ recursively; every `*.pf` file (case-insensitive) is one item.
 ## Env
 
 | Variable | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `GOPREFETCH_INPUT_DIR` | `/input` | evidence tree, recursed |
 | `GOPREFETCH_OUT_DIR` | `/output` | output root, one folder per prefetch file |
 | `GOPREFETCH_WORK_DIR` | `/work` | scratch (writable tmpfs); goprefetch needs none but honours it |
 | `GOPREFETCH_FORCE` | `0` | `1/true/yes/on`: rerun items that already have valid output |
 | `GOPREFETCH_FORMAT` | `json` | record format: `json` (JSONL) or `csv` |
-| `GOPREFETCH_LOG_LEVEL` | `info` | `error|warn|info|debug`, stderr only |
+| `GOPREFETCH_LOG_LEVEL` | `info` | `error\|warn\|info\|debug`, stderr only |
 
 ## Output
 
@@ -45,7 +45,7 @@ on a config error. Progress and errors go to stderr.
 ## Exit codes
 
 | Code | Status | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | 0 | `ok` | every item processed, or already up to date |
 | 1 | `nothing` | no `.pf` found, or every item failed |
 | 2 | `config_error` | bad variable, missing or unreadable input, unwritable output |

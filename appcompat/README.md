@@ -28,13 +28,13 @@ and `.LOG*` files are not items.
 ## Env
 
 | Variable | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `GOAPPCOMPAT_INPUT_DIR` | `/input` | evidence tree, recursed |
 | `GOAPPCOMPAT_OUT_DIR` | `/output` | output root, one folder per hive |
 | `GOAPPCOMPAT_WORK_DIR` | `/work` | writable tmpfs for the recovered copy during `.LOG` replay |
 | `GOAPPCOMPAT_FORCE` | `0` | `1/true/yes/on`: rerun items that already have valid output |
 | `GOAPPCOMPAT_FORMAT` | `json` | record format: `json` (JSONL) or `csv` |
-| `GOAPPCOMPAT_LOG_LEVEL` | `info` | `error|warn|info|debug`, stderr only |
+| `GOAPPCOMPAT_LOG_LEVEL` | `info` | `error\|warn\|info\|debug`, stderr only |
 
 ## Output
 
@@ -53,7 +53,7 @@ on a config error. Progress and errors go to stderr.
 ## Exit codes
 
 | Code | Status | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | 0 | `ok` | every item processed, or already up to date |
 | 1 | `nothing` | no SYSTEM hive with an AppCompatCache found, or every item failed |
 | 2 | `config_error` | bad variable, missing or unreadable input, unwritable output |

@@ -23,13 +23,13 @@ whatever its name.
 ## Env
 
 | Variable | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `GORB_INPUT_DIR` | `/input` | evidence tree, recursed |
 | `GORB_OUT_DIR` | `/output` | output root, one folder per `$I` record |
 | `GORB_WORK_DIR` | `/work` | scratch (writable tmpfs); gorb needs none but honours it |
 | `GORB_FORCE` | `0` | `1/true/yes/on`: rerun items that already have valid output |
 | `GORB_FORMAT` | `json` | record format: `json` (JSONL) or `csv` |
-| `GORB_LOG_LEVEL` | `info` | `error|warn|info|debug`, stderr only |
+| `GORB_LOG_LEVEL` | `info` | `error\|warn\|info\|debug`, stderr only |
 
 ## Output
 
@@ -47,7 +47,7 @@ on a config error. Progress and errors go to stderr.
 ## Exit codes
 
 | Code | Status | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | 0 | `ok` | every item processed, or already up to date |
 | 1 | `nothing` | no `$I` record found, or every item failed |
 | 2 | `config_error` | bad variable, missing or unreadable input, unwritable output |

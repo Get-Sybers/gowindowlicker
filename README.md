@@ -15,12 +15,12 @@ JSON summary line.
 
 ## The sub-tool is the parameter
 
-```
-gowindowlicker                     every parser (the default sweep)
-gowindowlicker live                every parser over the LIVE Windows host
-gowindowlicker <subtool>           one parser's env-driven batch mode, under
-                                   its canonical <SUBTOOL>_* block
-gowindowlicker <subtool> <args>    that parser's argv debug pass-through
+```text
+gowindowlicker                      every parser (the default sweep)
+gowindowlicker live                 every parser over the LIVE Windows host
+gowindowlicker <subtool>            one parser's env-driven batch mode, under
+                                    its canonical <SUBTOOL>_* block
+gowindowlicker <subtool> <args>     that parser's argv debug pass-through
 gowindowlicker --version | --print-contract
 ```
 
@@ -36,7 +36,7 @@ documenting what it parses, its `<SUBTOOL>_*` env block and its record
 shapes:
 
 | Sub-tool | Parses |
-|---|---|
+| --- | --- |
 | [`goprefetch`](prefetch/README.md) | Windows Prefetch: XP→Win11 `.pf`, MAM decompression in pure Go |
 | [`goese`](ese/README.md) | ESE databases: SRUM `SRUDB.dat` (IdMap/SID enrichment) and SUM `Current.mdb` |
 | [`gorb`](rb/README.md) | Recycle Bin `$I` records, v1 + v2 |
@@ -106,7 +106,7 @@ How it works, and why it is sound for live response:
 ## Env (the sweep)
 
 | Variable | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `GOWINDOWLICKER_INPUT_DIR` | `/input` | evidence tree, recursed read-only, shared by every sub-run |
 | `GOWINDOWLICKER_OUT_DIR` | `/output` | output root: one `<subtool>/` directory per parser, each holding one `<asset-id>.jsonl` per evidence asset |
 | `GOWINDOWLICKER_WORK_DIR` | `/work` | scratch (writable tmpfs), shared by every sub-run; a disk image's artefact sets are pulled here while its parsers run — bind a disk-backed directory for large images |
@@ -129,7 +129,7 @@ JSONL-only), and `GORE_BATCH` keeps selecting gore's `.reb` definition
 The sweep (bare or `lick`) writes one flat file per (parser, evidence asset)
 under `GOWINDOWLICKER_OUT_DIR`:
 
-```
+```text
 <OUT_DIR>/<subtool>/<asset-id>.jsonl   per parser — all of that parser's records for one asset
 ```
 
@@ -153,7 +153,7 @@ and writes as its own README declares.
 ## Exit codes
 
 | Code | Meaning |
-|---|---|
+| --- | --- |
 | 0 | success — every sub-run succeeded (or was already up-to-date) |
 | 1 | nothing produced — no sub-run found anything to parse |
 | 2 | config error — any sub-run hit a bad variable / missing input / unwritable output |
