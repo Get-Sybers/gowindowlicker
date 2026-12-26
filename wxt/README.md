@@ -9,9 +9,11 @@ JSONL or CSV. It covers the `Activity` table (the timeline core); columns a
 given Windows build's schema does not carry are omitted, never faked.
 
 SQLite needs a writable working area but the input is mounted read-only, so
-gowxt copies the database (and any `-wal`/`-shm` sidecar) into the work dir
+gowxt copies the database (with what its `-wal` holds) into the work dir
 and opens the copy; when the work dir is not writable it opens the original
-read-only and immutable, which cannot see an un-checkpointed `-wal`.
+read-only and immutable, which cannot see an un-checkpointed `-wal`. An
+`Activity` that is a view, or has computed columns, is not what Windows writes
+and fails.
 
 A sub-tool of [`get-sybers/gowindowlicker`](../README.md), the Windows dozen
 as one binary: run as `gowindowlicker gowxt` with no further arguments it

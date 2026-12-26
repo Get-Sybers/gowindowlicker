@@ -13,6 +13,7 @@ package main
 // an opt-in manifest mode so this wrapper is unnecessary.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -32,13 +33,15 @@ import (
 // hives, and its own registry set already stages it).
 const hostHive = `\Windows\System32\config\SOFTWARE`
 
-// materialise pulls image's sets into the scratch tree <work>/<image item> and
-// returns it — the diskimage.MaterialiseImage contract, plus --manifest, --hash
-// and the SOFTWARE selector. gomount's exit 1 (nothing on the volume matched) is
+// materialise pulls image's sets into the scratch tree <work>/<name> and returns
+// it — the diskimage.MaterialiseImage contract, plus --manifest, --hash and the
+// SOFTWARE selector. gomount's exit 1 (nothing on the volume matched) is
 // not an error: the tree is empty and the parsers find nothing, exactly as a
 // loose folder without their artefact; the manifest's metadata row still lands.
-func materialise(getenv func(string) string, work, image string, sets []string) (string, error) {
-	scratch := filepath.Join(work, diskimage.ImageItemName(filepath.Dir(image), image))
+// When some of the artefacts are there and cannot be read (exit 3), the tree with
+// the others comes beside the error. With any other error there is none.
+func materialise(getenv func(string) string, work, name, image string, sets []string) (string, error) {
+	scratch := filepath.Join(work, name)
 	if err := os.RemoveAll(scratch); err != nil {
 		return "", fmt.Errorf("clear scratch %s: %w", scratch, err)
 	}
@@ -55,16 +58,21 @@ func materialise(getenv func(string) string, work, image string, sets []string) 
 	args = append(args, "--select", hostHive, image)
 	cmd := exec.Command(diskimage.GomountPath(getenv), args...)
 	cmd.Stderr = os.Stderr
-	cmd.Stdout = nil // its summary line is not ours to print
-	if err := cmd.Run(); err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() == 1 {
-			return scratch, nil // nothing pulled
-		}
-		os.RemoveAll(scratch)
-		return "", fmt.Errorf("gomount materialise %s: %w", filepath.Base(image), err)
+	line, err := cmd.Output() // its summary line is not ours to print
+	if err == nil {
+		return scratch, nil
 	}
-	return scratch, nil
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == 1 {
+		return scratch, nil // nothing pulled
+	}
+	err = fmt.Errorf("gomount materialise %s: %w", filepath.Base(image), err)
+	var sum batch.Summary
+	if json.Unmarshal(line, &sum) == nil && sum.Exit == 3 && sum.Processed > 0 && len(sum.Failures) > 0 {
+		return scratch, fmt.Errorf("%w: %s", err, sum.Failures[0].Error)
+	}
+	os.RemoveAll(scratch)
+	return "", err
 }
 
 // imageHash reports whether gomount streams the container sha256 into the

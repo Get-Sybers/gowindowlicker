@@ -32,7 +32,6 @@ package le
 
 import (
 	"archive/tar"
-	"bytes"
 	"encoding/csv"
 	"encoding/json"
 	"flag"
@@ -49,6 +48,7 @@ import (
 
 	batch "github.com/Get-Sybers/gopinfo/framework"
 	"github.com/Get-Sybers/gopinfo/tstamp"
+	"github.com/Get-Sybers/gowindowlicker/internal/shelllink"
 	"github.com/Get-Sybers/gowindowlicker/origin"
 )
 
@@ -136,12 +136,29 @@ func recordFromLnk(f lnk.LnkFile, sourceFile string) *record {
 	}
 }
 
-func parseOne(path string) (*record, error) {
-	f, err := lnk.File(path)
+// parseBytes parses the bytes of one shell link, read from disk or a tar entry.
+func parseBytes(data []byte, sourceFile string) (*record, error) {
+	f, err := shelllink.Read(data)
 	if err != nil {
 		return nil, err
 	}
-	rec := recordFromLnk(f, path)
+	return recordFromLnk(f, sourceFile), nil
+}
+
+func parseOne(path string) (*record, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, shelllink.MaxSize))
+	if err != nil {
+		return nil, fmt.Errorf("read: %w", err)
+	}
+	rec, err := parseBytes(data, path)
+	if err != nil {
+		return nil, err
+	}
 	// the .lnk file's own fs timestamps (the Source* columns). mtime is
 	// portable; atime comes from the OS-specific stat payload via
 	// sourceAccessTime (the Linux stat_t on Linux, the Win32 file attributes on
@@ -179,12 +196,6 @@ func looksLikeLnk(path string) bool {
 	return hasLnkMagic(hdr[:])
 }
 
-// maxTarEntry caps how many bytes of a single tar entry are buffered before the
-// .lnk parse. A shell link is a few KB; the cap only bounds memory against a
-// pathological oversized entry (which is not a real .lnk and fails the parse,
-// counted and skipped like any other bad file).
-const maxTarEntry int64 = 32 << 20 // 32 MiB
-
 // parseTarStream reads a TAR archive from r — as `gomount stream` emits it: one
 // entry per regular file, entry name = the file's volume path, body = its bytes —
 // and parses each .lnk entry, selected by the .lnk extension or the 0x4C
@@ -211,7 +222,7 @@ func parseTarStream(r io.Reader, emit func(*record) error, quiet bool) (parsed, 
 			continue // only regular files carry bytes to parse
 		}
 		byExt := strings.EqualFold(filepath.Ext(hdr.Name), ".lnk")
-		buf, readErr := io.ReadAll(io.LimitReader(tr, maxTarEntry))
+		buf, readErr := io.ReadAll(io.LimitReader(tr, shelllink.MaxSize))
 		if !byExt && !(readErr == nil && hasLnkMagic(buf)) {
 			continue // not a .lnk by name or magic — skip without counting
 		}
@@ -220,13 +231,12 @@ func parseTarStream(r io.Reader, emit func(*record) error, quiet bool) (parsed, 
 			fmt.Fprintf(os.Stderr, "gole: FAILED %s: read: %v\n", hdr.Name, readErr)
 			continue
 		}
-		f, parseErr := lnk.Read(bytes.NewReader(buf), uint64(len(buf)))
+		rec, parseErr := parseBytes(buf, hdr.Name)
 		if parseErr != nil {
 			failed++
 			fmt.Fprintf(os.Stderr, "gole: FAILED %s: %v\n", hdr.Name, parseErr)
 			continue
 		}
-		rec := recordFromLnk(f, hdr.Name)
 		// The tar header carries mtime (SourceModified) but no atime, so
 		// SourceAccessed is left empty here rather than faked.
 		rec.SourceModified = tstamp.RFC3339Nano(hdr.ModTime)

@@ -69,25 +69,33 @@ func TestDecodeShellItem_UndecodedTypeNoInventedName(t *testing.T) {
 	}
 }
 
-func TestIsCleanName(t *testing.T) {
-	for _, ok := range []string{"Users", "patcher", "Wondershare Filmora", "survey.zip", "café"} {
-		if !isCleanName(ok) {
-			t.Errorf("isCleanName(%q) = false, want true", ok)
-		}
-	}
-	// misaligned-UTF16 junk (high CJK codepoints) must be rejected
-	for _, bad := range []string{"\u1cdc.", "\u2d29\u3a90", ""} {
-		if isCleanName(bad) {
-			t.Errorf("isCleanName(%q) = true, want false", bad)
+// Real directory items, one of each layout the extension block had before.
+func TestDecodeShellItem_FileEntry_OlderWindows(t *testing.T) {
+	for _, c := range []struct{ windows, item, want string }{
+		{"XP, version 3", "5c00310000000000043b8c791000444f43554d457e310000440003000400efbe4b37f86a043b8c7914000000" +
+			"44006f00630075006d0065006e0074007300200061006e0064002000530065007400740069006e0067007300000018000000",
+			"Documents and Settings"},
+		{"Vista, version 7", "4e00310000000000e738a245100057696e646f777300380007000400efbe33381b4de738a245260000004d4f0400" +
+			"0000310000000000000000000000570069006e0064006f007700730000001600", "Windows"},
+		{"7, version 8", "8800310000000000fa40ca39110050524f4752417e310000700008000400efbefa40c02cfa40ca392a0000003d00" +
+			"0000000001000000000000000000460000000000500072006f006700720061006d002000460069006c0065007300" +
+			"000040007300680065006c006c00330032002e0064006c006c002c002d003200310037003800310000001800", "Program Files"},
+	} {
+		if name, th := decodeShellItem(unhex(t, c.item)); name != c.want || th != "0x31" {
+			t.Errorf("Windows %s: %q, %q, want %q", c.windows, name, th, c.want)
 		}
 	}
 }
 
-func TestNumericHelpers(t *testing.T) {
-	if !isNumeric("0") || !isNumeric("42") || isNumeric("") || isNumeric("1a") {
-		t.Error("isNumeric wrong")
+func TestSlotOf(t *testing.T) {
+	for name, want := range map[string]int{"0": 0, "42": 42, "2147483647": 2147483647} {
+		if got, ok := slotOf(name); !ok || got != want {
+			t.Errorf("slotOf(%q) = %d, %v", name, got, ok)
+		}
 	}
-	if atoiSafe("0") != 0 || atoiSafe("42") != 42 || atoiSafe("007") != 7 {
-		t.Error("atoiSafe wrong")
+	for _, name := range []string{"", "1a", "-1", "+1", "007", "2147483648", "99999999999999999999", "MRUListEx"} {
+		if got, ok := slotOf(name); ok {
+			t.Errorf("slotOf(%q) = %d, want none", name, got)
+		}
 	}
 }

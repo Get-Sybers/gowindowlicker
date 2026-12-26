@@ -27,15 +27,17 @@
 package origin
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
-	"www.velocidex.com/golang/regparser"
-
 	batch "github.com/Get-Sybers/gopinfo/framework"
 	"github.com/Get-Sybers/gopinfo/record"
+
+	"github.com/Get-Sybers/gowindowlicker/internal/contain"
+	"github.com/Get-Sybers/gowindowlicker/internal/hive"
 )
 
 // Stamp re-exports record.Stamp (what framework Config.Stamp returns) so a
@@ -101,8 +103,7 @@ func forInput(root string) *resolved {
 	if cached != nil && cachedKey == root {
 		return cached
 	}
-	cachedKey = root
-	cached = &resolved{
+	cachedKey, cached = root, &resolved{
 		manifest: record.LoadManifest(root),
 		host:     readHost(root),
 	}
@@ -113,11 +114,14 @@ func forInput(root string) *resolved {
 // returns it as host.id (record.Host.MachineID). nil when the hive is absent
 // (not staged, a loose tree) or carries no value.
 func readHost(root string) *record.Host {
-	hive := resolveHive(root, "Windows", "System32", "config", "SOFTWARE")
-	if hive == "" {
+	path := resolveHive(root, "Windows", "System32", "config", "SOFTWARE")
+	if path == "" {
 		return nil
 	}
-	guid := machineGUID(hive)
+	var guid string
+	if err := contain.Call(func() error { guid = machineGUID(path); return nil }); err != nil {
+		fmt.Fprintf(os.Stderr, "gowindowlicker: no host id out of %s: %v\n", path, err)
+	}
 	if guid == "" {
 		return nil
 	}
@@ -129,24 +133,23 @@ func readHost(root string) *record.Host {
 // is read without .LOG replay: MachineGuid is written once at install and is
 // never a pending transaction. "" when the key or value is absent.
 func machineGUID(hivePath string) string {
-	f, err := os.Open(hivePath)
+	h, err := hive.OpenFile(hivePath, "", false)
 	if err != nil {
 		return ""
 	}
-	defer func() { _ = f.Close() }()
-	reg, err := regparser.NewRegistry(f)
-	if err != nil {
-		return ""
-	}
-	node := reg.OpenKey(`Microsoft\Cryptography`)
+	defer h.Close()
+	return guidIn(h)
+}
+
+// guidIn reads the MachineGuid of a SOFTWARE hive.
+func guidIn(h *hive.Hive) string {
+	node := h.Key(`Microsoft\Cryptography`)
 	if node == nil {
 		return ""
 	}
 	for _, v := range node.Values() {
-		if strings.EqualFold(v.ValueName(), "MachineGuid") {
-			if vd := v.ValueData(); vd != nil {
-				return cleanSZ(vd.String)
-			}
+		if strings.EqualFold(v.Name, "MachineGuid") {
+			return cleanSZ(v.Data().String)
 		}
 	}
 	return ""

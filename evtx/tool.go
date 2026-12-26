@@ -45,6 +45,7 @@ import (
 	"time"
 
 	batch "github.com/Get-Sybers/gopinfo/framework"
+	"github.com/Get-Sybers/gopinfo/tstamp"
 	"github.com/Get-Sybers/gowindowlicker/origin"
 
 	"github.com/Velocidex/ordereddict"
@@ -71,13 +72,24 @@ type record struct {
 }
 
 // asText renders an EventData value as the #text convention requires: a plain
-// string, never a Go type artefact.
+// string, never a Go type artefact. Binary is hex, as Windows shows it, and a list
+// its items.
 func asText(v interface{}) string {
 	switch t := v.(type) {
 	case nil:
 		return ""
 	case string:
 		return t
+	case []byte:
+		return fmt.Sprintf("%X", t)
+	case []string:
+		return strings.Join(t, ", ")
+	case []interface{}:
+		items := make([]string, len(t))
+		for i, item := range t {
+			items[i] = asText(item)
+		}
+		return strings.Join(items, ", ")
 	case bool:
 		return strconv.FormatBool(t)
 	case int64:
@@ -104,6 +116,30 @@ func buildPayload(event *ordereddict.Dict) (string, error) {
 		data := make([]map[string]string, 0, len(ed.Keys()))
 		for _, k := range ed.Keys() {
 			v, _ := ed.Get(k)
+			// go-evtx leaves <Data Name="..."> elements as they are, all in one
+			// list, as soon as one of them has no value
+			list, _ := v.([]interface{})
+			if d, ok := v.(*ordereddict.Dict); ok {
+				list = []interface{}{d}
+			}
+			unnamed := make([]interface{}, 0, len(list))
+			for _, item := range list {
+				d, _ := item.(*ordereddict.Dict)
+				if d == nil {
+					unnamed = append(unnamed, item)
+				} else if name, ok := d.GetString("Name"); ok {
+					value, _ := d.Get("Value")
+					data = append(data, map[string]string{"@Name": name, "#text": asText(value)})
+				} else {
+					unnamed = append(unnamed, item)
+				}
+			}
+			if list != nil && len(unnamed) == 0 {
+				continue
+			}
+			if list != nil {
+				v = unnamed
+			}
 			data = append(data, map[string]string{"@Name": k, "#text": asText(v)})
 		}
 		b, err := json.Marshal(map[string]interface{}{"EventData": map[string]interface{}{"Data": data}})
@@ -142,7 +178,7 @@ func systemTime(system *ordereddict.Dict) string {
 		sec--
 		nsec += 1_000_000_000
 	}
-	return time.Unix(sec, nsec).UTC().Format(time.RFC3339Nano)
+	return tstamp.RFC3339Nano(time.Unix(sec, nsec))
 }
 
 func eventID(system *ordereddict.Dict) int64 {
@@ -202,17 +238,20 @@ func parseFile(path string, emitJSON func(*record) error, emitXML func(*record) 
 		return 0, 0, err
 	}
 	defer fd.Close()
+	return parseLog(fd, filepath.Base(path), emitJSON, emitXML)
+}
+
+// parseLog is parseFile on an open log; src is its name in the records.
+func parseLog(fd io.ReadSeeker, src string, emitJSON func(*record) error, emitXML func(*record) error) (int, int, error) {
 	chunks, err := evtx.GetChunks(fd)
 	if err != nil {
 		return 0, 0, err
 	}
-	src := filepath.Base(path)
 	n, skipped := 0, 0
 	for _, chunk := range chunks {
-		records, err := chunk.Parse(0)
-		if err != nil {
-			skipped++ // a torn chunk is skipped; the rest of the log still parses
-			continue
+		records, torn, err := readChunk(chunk)
+		if torn || err != nil {
+			skipped++ // what a torn chunk still has is read; the rest of the log parses anyway
 		}
 		for _, r := range records {
 			em, ok := r.Event.(*ordereddict.Dict)

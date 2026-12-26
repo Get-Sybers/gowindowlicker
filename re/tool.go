@@ -46,6 +46,8 @@ import (
 	"www.velocidex.com/golang/regparser"
 
 	batch "github.com/Get-Sybers/gopinfo/framework"
+	"github.com/Get-Sybers/gowindowlicker/internal/hive"
+	"github.com/Get-Sybers/gowindowlicker/internal/wintext"
 	"github.com/Get-Sybers/gowindowlicker/origin"
 )
 
@@ -120,16 +122,19 @@ func hiveTypeOf(path string) string {
 // it: strings/multi-sz/ints as text, binary as hex (never a Go artefact).
 // The integer branch is keyed off the value *type*, not off Uint64 being
 // non-zero, so a genuine DWORD/QWORD of 0 renders as "0" rather than falling
-// through to the raw-byte (hex/empty) branch.
+// through to the raw-byte (hex/empty) branch; one whose bytes make no number of
+// its type does fall through.
 func valueDataString(vd *regparser.ValueData) string {
 	if vd == nil {
 		return ""
 	}
 	switch vd.Type {
 	case regparser.REG_DWORD, regparser.REG_DWORD_BIG_ENDIAN, regparser.REG_QWORD:
-		return strconv.FormatUint(vd.Uint64, 10)
+		if vd.Error == nil {
+			return strconv.FormatUint(vd.Uint64, 10)
+		}
 	case regparser.REG_SZ, regparser.REG_EXPAND_SZ:
-		return vd.String
+		return strings.TrimRight(vd.String, "\x00") // its end mark; one further in stays
 	case regparser.REG_MULTI_SZ:
 		return strings.Join(vd.MultiSz, " ")
 	}
@@ -146,38 +151,24 @@ func valueDataString(vd *regparser.ValueData) string {
 	return ""
 }
 
-func lastWrite(node *regparser.CM_KEY_NODE) string {
-	if node == nil {
-		return ""
-	}
-	ft := node.LastWriteTime()
-	if ft == nil || ft.Time.IsZero() {
-		return ""
-	}
-	// space-separated: byakugan's recmd_batch normalises " " -> "T" to ISO.
-	return ft.Time.UTC().Format("2006-01-02 15:04:05.0000000")
-}
-
 // emitKey emits one record per value of `node` (the key found at bk.KeyPath, or
 // a subkey when recursing). keyPath is the full path of `node`.
-func emitKey(reg *regparser.Registry, node *regparser.CM_KEY_NODE, keyPath string,
+func emitKey(node *hive.Key, keyPath string,
 	bk batchKey, hivePath, hiveType string, e *emitter) (int, error) {
-	if node == nil {
-		return 0, nil
-	}
-	lw := lastWrite(node)
+	// space-separated: byakugan's recmd_batch normalises " " -> "T" to ISO.
+	lw := wintext.Time(node.LastWrite, "2006-01-02 15:04:05.0000000")
 	n := 0
 	values := node.Values()
 	for _, v := range values {
-		name := v.ValueName()
+		name := v.Name
 		if bk.ValueName != "" && !strings.EqualFold(name, bk.ValueName) {
 			continue // a named-value key emits only that value
 		}
 		rec := &record{
 			HivePath: hivePath, HiveType: hiveType, Category: bk.Category,
 			Description: bk.Description, Comment: bk.Comment, KeyPath: keyPath,
-			ValueName: name, ValueType: v.TypeString(),
-			ValueData: valueDataString(v.ValueData()), LastWriteTimestamp: lw,
+			ValueName: name, ValueType: regparser.RegTypeToString(v.Type),
+			ValueData: valueDataString(v.Data()), LastWriteTimestamp: lw,
 			Recursive: bk.Recursive, Deleted: false,
 		}
 		if err := e.emit(rec); err != nil {
@@ -199,7 +190,7 @@ func emitKey(reg *regparser.Registry, node *regparser.CM_KEY_NODE, keyPath strin
 	}
 	if bk.Recursive {
 		for _, sub := range node.Subkeys() {
-			sn, err := emitKey(reg, sub, keyPath+"\\"+sub.Name(), bk, hivePath, hiveType, e)
+			sn, err := emitKey(sub, keyPath+"\\"+sub.Name, bk, hivePath, hiveType, e)
 			if err != nil {
 				return n, err
 			}
@@ -209,31 +200,37 @@ func emitKey(reg *regparser.Registry, node *regparser.CM_KEY_NODE, keyPath strin
 	return n, nil
 }
 
+// runHive extracts the batch's keys from the hive at hivePath, with its sibling
+// .LOG1/.LOG2 replayed when replay is set. What damage or a failed replay leaves
+// out is a fidelity warning, so it is surfaced even under -q; a successful
+// recovery is routine progress, shown only when not quiet.
 func runHive(hivePath string, b *rebBatch, workDir string, replay, quiet bool, e *emitter) (int, error) {
-	reg, cleanup, note, replayFailed, err := openHive(hivePath, workDir, replay)
+	h, err := hive.OpenFile(hivePath, workDir, replay)
 	if err != nil {
 		return 0, err
 	}
-	defer cleanup()
-	// A dirty-hive replay that fell back to the committed state is a fidelity
-	// warning (recent transactions may be missing), so surface it even under -q;
-	// a successful recovery is routine progress, shown only when not quiet.
-	if replayFailed {
-		fmt.Fprintf(os.Stderr, "gore: WARNING %s: %s\n", hivePath, note)
-	} else if !quiet && note != "" && note != "committed" {
-		fmt.Fprintf(os.Stderr, "gore: %s: %s\n", hivePath, note)
+	defer h.Close()
+	if h.Replayed && !quiet {
+		fmt.Fprintf(os.Stderr, "gore: %s: recovered via .LOG replay\n", hivePath)
 	}
+	n, err := extract(h, b, hivePath, e)
+	h.Warn("gore", hivePath)
+	return n, err
+}
+
+// extract emits the records of every batch key that h has.
+func extract(h *hive.Hive, b *rebBatch, hivePath string, e *emitter) (int, error) {
 	hiveType := hiveTypeOf(hivePath)
 	n := 0
 	for _, bk := range b.Keys {
 		if bk.HiveType != "" && !strings.EqualFold(bk.HiveType, hiveType) {
 			continue // this batch key targets a different hive type
 		}
-		node := reg.OpenKey(bk.KeyPath)
+		node := h.Key(bk.KeyPath)
 		if node == nil {
 			continue // key absent in this hive
 		}
-		kn, err := emitKey(reg, node, bk.KeyPath, bk, hivePath, hiveType, e)
+		kn, err := emitKey(node, bk.KeyPath, bk, hivePath, hiveType, e)
 		if err != nil {
 			return n, err
 		}
@@ -518,57 +515,4 @@ func Main(version, contractYML string) {
 		fmt.Fprintf(os.Stderr, "gore: %d hive(s) failed to parse\n", failed)
 		os.Exit(2)
 	}
-}
-
-// openHive opens the hive at p for reading. When replay is set and sibling
-// .LOG1/.LOG2 dirty-hive logs are present it replays them (regparser.RecoverHive)
-// into a recovered copy written under workDir (RecoverHive honours $TMPDIR), and
-// parses that; otherwise the committed hive. Graceful: a replay error or
-// unusable workDir falls back to the committed hive, never a hard fail.
-// The returned bool is set when a dirty-hive .LOG replay was attempted but
-// failed and parsing fell back to the committed state (a fidelity warning).
-func openHive(p, workDir string, replay bool) (*regparser.Registry, func(), string, bool, error) {
-	hf, err := os.Open(p)
-	if err != nil {
-		return nil, nil, "", false, err
-	}
-	var logs []*os.File
-	if replay {
-		for _, suffix := range []string{".LOG1", ".LOG2"} {
-			if lf, lerr := os.Open(p + suffix); lerr == nil {
-				logs = append(logs, lf)
-			}
-		}
-	}
-	if len(logs) > 0 {
-		old := os.Getenv("TMPDIR")
-		_ = os.Setenv("TMPDIR", workDir)
-		recovered, rerr := regparser.RecoverHive(hf, logs...)
-		_ = os.Setenv("TMPDIR", old)
-		for _, lf := range logs {
-			lf.Close()
-		}
-		if rerr == nil {
-			hf.Close()
-			reg, nerr := regparser.NewRegistry(recovered)
-			if nerr != nil {
-				recovered.Close()
-				os.Remove(recovered.Name())
-				return nil, nil, "", false, nerr
-			}
-			return reg, func() { recovered.Close(); os.Remove(recovered.Name()) }, "recovered via .LOG replay", false, nil
-		}
-		reg, nerr := regparser.NewRegistry(hf)
-		if nerr != nil {
-			hf.Close()
-			return nil, nil, "", false, nerr
-		}
-		return reg, func() { hf.Close() }, fmt.Sprintf("committed (.LOG replay failed: %v)", rerr), true, nil
-	}
-	reg, nerr := regparser.NewRegistry(hf)
-	if nerr != nil {
-		hf.Close()
-		return nil, nil, "", false, nerr
-	}
-	return reg, func() { hf.Close() }, "committed", false, nil
 }

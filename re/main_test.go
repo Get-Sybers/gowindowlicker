@@ -21,6 +21,9 @@ func TestValueDataString(t *testing.T) {
 		{"binary", &regparser.ValueData{Type: regparser.REG_BINARY, Data: []byte{0xde, 0xad}}, "dead"},
 		// A REG_BINARY value whose bytes happen to be all-zero still renders as
 		// hex, not the integer path (regression guard for the type-keyed switch).
+		{"string", &regparser.ValueData{Type: regparser.REG_SZ, String: "a.exe\x00"}, "a.exe"},
+		{"empty string", &regparser.ValueData{Type: regparser.REG_SZ, String: "\x00"}, ""},
+		{"hidden behind a NUL", &regparser.ValueData{Type: regparser.REG_EXPAND_SZ, String: "a\x00b\x00"}, "a\x00b"},
 		{"binary-zero", &regparser.ValueData{Type: regparser.REG_BINARY, Data: []byte{0x00, 0x00}}, "0000"},
 	}
 	for _, c := range cases {

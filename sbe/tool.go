@@ -28,6 +28,7 @@
 package sbe
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
@@ -37,12 +38,13 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 
-	"www.velocidex.com/golang/regparser"
-
 	batch "github.com/Get-Sybers/gopinfo/framework"
+	"github.com/Get-Sybers/gowindowlicker/internal/hive"
+	"github.com/Get-Sybers/gowindowlicker/internal/wintext"
 	"github.com/Get-Sybers/gowindowlicker/origin"
 )
 
@@ -100,52 +102,26 @@ func indexZero(b []byte) int {
 }
 
 // beefLongName extracts the Unicode long name from a file-entry's BEEF0004
-// extension block, or "" if it cannot be located cleanly.
+// extension block, or "" if it has none.
 //
-// The long name is a null-terminated UTF-16LE string whose offset within the
-// block is version-dependent (empirically verified against real Win8.1/10
-// hives: version 9 places it at block+46, past the created/accessed DOS
-// timestamps, the version-7 NTFS file reference, and the version-8 fields).
-// A candidate is accepted only if it decodes to a clean filename (isCleanName),
-// which rejects the misaligned high-codepoint junk a wrong offset yields; the
-// caller falls back to the ANSI short name when this returns "".
+// The block grew with Windows, and the name moved: it begins at byte 20 in XP, 38
+// in Vista, 42 in 7 and 8, and 46 since 8.1. The block itself says where, in the
+// field at byte 16 (checked against real items of all four).
 func beefLongName(item []byte) string {
-	sig := []byte{0x04, 0x00, 0xEF, 0xBE}
-	idx := -1
-	for i := 0; i+4 <= len(item); i++ {
-		if item[i] == sig[0] && item[i+1] == sig[1] && item[i+2] == sig[2] && item[i+3] == sig[3] {
-			idx = i
-			break
-		}
-	}
-	if idx < 4 {
+	sig := bytes.Index(item, []byte{0x04, 0x00, 0xEF, 0xBE})
+	if sig < 4 { // the signature is at block offset 4
 		return ""
 	}
-	bs := idx - 4 // block start (signature is at block offset 4)
-	if bs+4 > len(item) {
+	block := item[sig-4:]
+	block = block[:min(len(block), int(binary.LittleEndian.Uint16(block)))]
+	if len(block) < 18 {
 		return ""
 	}
-	ver := binary.LittleEndian.Uint16(item[bs+2 : bs+4])
-	// version-based header size (offset from block start to the long name)
-	var candidates []int
-	switch {
-	case ver >= 8:
-		candidates = []int{bs + 46, bs + 38, bs + 18}
-	case ver == 7:
-		candidates = []int{bs + 38, bs + 18}
-	case ver >= 3:
-		candidates = []int{bs + 18}
-	default:
+	name := int(binary.LittleEndian.Uint16(block[16:]))
+	if name < 20 || name >= len(block) {
 		return ""
 	}
-	for _, off := range candidates {
-		if off >= 0 && off < len(item) {
-			if n := utf16FromLE(item[off:]); isCleanName(n) {
-				return n
-			}
-		}
-	}
-	return ""
+	return utf16FromLE(block[name:])
 }
 
 func utf16FromLE(b []byte) string {
@@ -158,27 +134,6 @@ func utf16FromLE(b []byte) string {
 		u = append(u, c)
 	}
 	return string(utf16.Decode(u))
-}
-
-// isCleanName reports whether s is a plausible filename: 1..260 runes, every one
-// a letter/digit/space or common filename punctuation. This cleanly rejects the
-// random high-codepoint runes produced when a UTF-16 name is read at the wrong
-// offset (a correctly aligned name is latin/ASCII-ish text).
-func isCleanName(s string) bool {
-	if len(s) < 1 || len([]rune(s)) > 260 {
-		return false
-	}
-	const punct = " .-_()[]{}&'+,;=!@#$%^~`" + " "
-	for _, r := range s {
-		switch {
-		case r >= '0' && r <= '9', r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z':
-		case strings.ContainsRune(punct, r):
-		case r >= 0x00c0 && r <= 0x024f: // Latin-1/Extended letters (accented names)
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // decodeShellItem returns (name, shellTypeHex). name is "" when the type is not
@@ -206,82 +161,55 @@ func decodeShellItem(item []byte) (string, string) {
 		if long := beefLongName(item); long != "" {
 			return long, th
 		}
-		if len(item) > 14 { // ANSI primary (short) name at offset 14
+		if len(item) > 14 { // primary (short) name at offset 14: Unicode or ANSI
+			if t&0x04 != 0 {
+				return utf16FromLE(item[14:]), th
+			}
 			return cstr(item[14:]), th
 		}
 	}
 	return "", th
 }
 
-func dwordValue(node *regparser.CM_KEY_NODE, name string) (int64, bool) {
-	for _, v := range node.Values() {
-		if strings.EqualFold(v.ValueName(), name) {
-			vd := v.ValueData()
-			if vd != nil {
-				return int64(vd.Uint64), true
-			}
-		}
-	}
-	return 0, false
-}
-
-func mruOrder(node *regparser.CM_KEY_NODE) map[int]int {
+// mruOrder reads MRUListEx: the slots of a bag, last used first.
+func mruOrder(b []byte) map[int]int {
 	order := map[int]int{}
-	for _, v := range node.Values() {
-		if strings.EqualFold(v.ValueName(), "MRUListEx") {
-			vd := v.ValueData()
-			if vd == nil {
-				break
-			}
-			b := vd.Data
-			pos := 0
-			for i := 0; i+4 <= len(b); i += 4 {
-				slot := int(int32(binary.LittleEndian.Uint32(b[i : i+4])))
-				if slot < 0 {
-					break // 0xFFFFFFFF terminator
-				}
-				order[slot] = pos
-				pos++
-			}
+	pos := 0
+	for i := 0; i+4 <= len(b); i += 4 {
+		slot := int(int32(binary.LittleEndian.Uint32(b[i : i+4])))
+		if slot < 0 {
+			break // 0xFFFFFFFF terminator
 		}
+		order[slot] = pos
+		pos++
 	}
 	return order
 }
 
-func lastWrite(node *regparser.CM_KEY_NODE) string {
-	if node == nil {
-		return ""
-	}
-	ft := node.LastWriteTime()
-	if ft == nil || ft.Time.IsZero() {
-		return ""
-	}
-	return ft.Time.UTC().Format("2006-01-02 15:04:05.0000000")
-}
-
 // walkBag recurses a BagMRU node: each numbered value is a shell item; the
 // same-numbered subkey is its child bag.
-func walkBag(node *regparser.CM_KEY_NODE, keyPath, parentPath, hivePath string, e *emitter) (int, error) {
-	if node == nil {
-		return 0, nil
-	}
-	order := mruOrder(node)
-	nodeSlot, _ := dwordValue(node, "NodeSlot")
-	lw := lastWrite(node)
+func walkBag(node *hive.Key, keyPath, parentPath, hivePath string, e *emitter) (int, error) {
+	var order map[int]int
+	var nodeSlot int64
+	lw := wintext.Time(node.LastWrite, "2006-01-02 15:04:05.0000000")
 	// index the numbered shell-item values
 	items := map[int][]byte{}
 	for _, v := range node.Values() {
-		name := v.ValueName()
-		if isNumeric(name) {
-			if vd := v.ValueData(); vd != nil && len(vd.Data) > 0 {
-				items[atoiSafe(name)] = vd.Data
+		switch slot, ok := slotOf(v.Name); {
+		case ok:
+			if b := v.Data().Data; len(b) > 0 {
+				items[slot] = b
 			}
+		case order == nil && strings.EqualFold(v.Name, "MRUListEx"):
+			order = mruOrder(v.Data().Data)
+		case strings.EqualFold(v.Name, "NodeSlot"):
+			nodeSlot = int64(v.Data().Uint64)
 		}
 	}
-	subByIdx := map[int]*regparser.CM_KEY_NODE{}
+	subByIdx := map[int]*hive.Key{}
 	for _, sk := range node.Subkeys() {
-		if isNumeric(sk.Name()) {
-			subByIdx[atoiSafe(sk.Name())] = sk
+		if slot, ok := slotOf(sk.Name); ok {
+			subByIdx[slot] = sk
 		}
 	}
 	slots := make([]int, 0, len(items))
@@ -314,7 +242,7 @@ func walkBag(node *regparser.CM_KEY_NODE, keyPath, parentPath, hivePath string, 
 		}
 		n++
 		if sub, ok := subByIdx[slot]; ok {
-			sn, err := walkBag(sub, keyPath+"\\"+sub.Name(), abs, hivePath, e)
+			sn, err := walkBag(sub, keyPath+"\\"+sub.Name, abs, hivePath, e)
 			if err != nil {
 				return n, err
 			}
@@ -332,23 +260,29 @@ var bagRoots = []string{
 	`Local Settings\Software\Microsoft\Windows\ShellNoRoam\BagMRU`,
 }
 
+// runHive walks the shellbags of the hive at hivePath, with its sibling
+// .LOG1/.LOG2 replayed when replay is set. What damage or a failed replay leaves
+// out is a fidelity warning, so it is surfaced even under -q; a successful
+// recovery is routine progress, shown only when not quiet.
 func runHive(hivePath, workDir string, replay, quiet bool, e *emitter) (int, error) {
-	reg, cleanup, note, replayFailed, err := openHive(hivePath, workDir, replay)
+	h, err := hive.OpenFile(hivePath, workDir, replay)
 	if err != nil {
 		return 0, err
 	}
-	defer cleanup()
-	// A dirty-hive replay that fell back to the committed state is a fidelity
-	// warning (recent shellbag transactions may be missing), so surface it even
-	// under -q; a successful recovery is routine progress, shown only when not quiet.
-	if replayFailed {
-		fmt.Fprintf(os.Stderr, "gosbe: WARNING %s: %s\n", hivePath, note)
-	} else if !quiet && note != "" && note != "committed" {
-		fmt.Fprintf(os.Stderr, "gosbe: %s: %s\n", hivePath, note)
+	defer h.Close()
+	if h.Replayed && !quiet {
+		fmt.Fprintf(os.Stderr, "gosbe: %s: recovered via .LOG replay\n", hivePath)
 	}
+	n, err := walkRoots(h, hivePath, e)
+	h.Warn("gosbe", hivePath)
+	return n, err
+}
+
+// walkRoots emits the shellbags below every BagMRU root that h has.
+func walkRoots(h *hive.Hive, hivePath string, e *emitter) (int, error) {
 	n := 0
 	for _, root := range bagRoots {
-		node := reg.OpenKey(root)
+		node := h.Key(root)
 		if node == nil {
 			continue
 		}
@@ -361,24 +295,11 @@ func runHive(hivePath, workDir string, replay, quiet bool, e *emitter) (int, err
 	return n, nil
 }
 
-func isNumeric(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, c := range s {
-		if c < '0' || c > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func atoiSafe(s string) int {
-	n := 0
-	for _, c := range s {
-		n = n*10 + int(c-'0')
-	}
-	return n
+// slotOf reads the number that a shell item and its child bag are named by, in
+// the one way Windows writes it: "007" or a number beyond 31 bits is no slot.
+func slotOf(name string) (int, bool) {
+	n, err := strconv.ParseInt(name, 10, 32)
+	return int(n), err == nil && n >= 0 && strconv.FormatInt(n, 10) == name
 }
 
 type emitter struct {
@@ -447,56 +368,6 @@ func openOut(dir, name, defName string) (io.WriteCloser, error) {
 		name = defName
 	}
 	return os.Create(filepath.Join(dir, name))
-}
-
-// openHive: replay .LOG1/.LOG2 into a recovered copy under workDir when replay
-// is set and they exist, else parse the committed hive. Graceful fallback.
-// The returned bool is set when a dirty-hive .LOG replay was attempted but
-// failed and parsing fell back to the committed state (a fidelity warning).
-func openHive(p, workDir string, replay bool) (*regparser.Registry, func(), string, bool, error) {
-	hf, err := os.Open(p)
-	if err != nil {
-		return nil, nil, "", false, err
-	}
-	var logs []*os.File
-	if replay {
-		for _, suffix := range []string{".LOG1", ".LOG2"} {
-			if lf, lerr := os.Open(p + suffix); lerr == nil {
-				logs = append(logs, lf)
-			}
-		}
-	}
-	if len(logs) > 0 {
-		old := os.Getenv("TMPDIR")
-		_ = os.Setenv("TMPDIR", workDir)
-		recovered, rerr := regparser.RecoverHive(hf, logs...)
-		_ = os.Setenv("TMPDIR", old)
-		for _, lf := range logs {
-			lf.Close()
-		}
-		if rerr == nil {
-			hf.Close()
-			reg, nerr := regparser.NewRegistry(recovered)
-			if nerr != nil {
-				recovered.Close()
-				os.Remove(recovered.Name())
-				return nil, nil, "", false, nerr
-			}
-			return reg, func() { recovered.Close(); os.Remove(recovered.Name()) }, "recovered via .LOG replay", false, nil
-		}
-		reg, nerr := regparser.NewRegistry(hf)
-		if nerr != nil {
-			hf.Close()
-			return nil, nil, "", false, nerr
-		}
-		return reg, func() { hf.Close() }, fmt.Sprintf("committed (.LOG replay failed: %v)", rerr), true, nil
-	}
-	reg, nerr := regparser.NewRegistry(hf)
-	if nerr != nil {
-		hf.Close()
-		return nil, nil, "", false, nerr
-	}
-	return reg, func() { hf.Close() }, "committed", false, nil
 }
 
 // Tool binds this parser to the shared batch runtime.

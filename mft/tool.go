@@ -36,7 +36,6 @@ package mft
 import (
 	"archive/tar"
 	"bytes"
-	"context"
 	"encoding/csv"
 	"encoding/json"
 	"flag"
@@ -49,9 +48,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	ntfs "www.velocidex.com/golang/go-ntfs/parser"
 
+	"github.com/Get-Sybers/gomount/ntfsguard"
 	batch "github.com/Get-Sybers/gopinfo/framework"
 	"github.com/Get-Sybers/gopinfo/tstamp"
 	"github.com/Get-Sybers/gowindowlicker/origin"
@@ -110,43 +111,109 @@ func (r *record) csvRow() []string {
 	}
 }
 
-// ts renders an MFT timestamp as RFC3339 UTC, or "" when zero (a null time is
-// honest; a fabricated epoch is not).
+// fileRecords returns the record of a file and one for each of its alternate data
+// streams, or none for an entry without a name. go-ntfs has ParseMFTFile for this,
+// but it gives every alternate stream 64 bytes, an empty file the size of its
+// first stream, and a time that was never set the year 2185.
+func fileRecords(ctx *ntfs.NTFSContext, entry *ntfs.MFT_ENTRY) []*record {
+	var (
+		si, fn       []uint64 // the times: created, modified, record changed, accessed
+		names, types []string
+		streams      []string // alternate ones, by name
+		sizes        = map[string]int64{}
+	)
+	r := &record{
+		EntryNumber:           int64(entry.Record_number()),
+		SequenceNumber:        entry.Sequence_value(),
+		InUse:                 entry.Flags().IsSet("ALLOCATED"),
+		ReferenceCount:        int64(entry.Link_count()),
+		IsDirectory:           entry.Flags().IsSet("DIRECTORY"),
+		LogfileSequenceNumber: entry.Logfile_sequence_number(),
+	}
+	for _, a := range entry.EnumerateAttributes(ctx) {
+		switch a.Type().Value {
+		case ntfs.ATTR_TYPE_STANDARD_INFORMATION:
+			data := a.Data(ctx)
+			si = macb(data, 0)
+			r.SiFlags = ctx.Profile.STANDARD_INFORMATION(data, 0).Flags().DebugString()
+		case ntfs.ATTR_TYPE_FILE_NAME:
+			data := a.Data(ctx)
+			name := ctx.Profile.FILE_NAME(data, 0)
+			if len(names) == 0 {
+				fn = macb(data, 8)
+				r.ParentEntryNumber, r.ParentSequenceNumber = name.MftReference(), name.Seq_num()
+			}
+			names, types = append(names, name.Name()), append(types, name.NameType().Name)
+		case ntfs.ATTR_TYPE_DATA:
+			// a stream in several parts has its size in the first
+			name := a.Name()
+			if _, ok := sizes[name]; ok || !a.IsResident() && a.Runlist_vcn_start() != 0 {
+				continue
+			}
+			if sizes[name] = a.DataSize(); name != "" {
+				streams = append(streams, name)
+			}
+		}
+	}
+	if si == nil || fn == nil {
+		return nil
+	}
+	r.FileName = displayName(names, types)
+	r.Extension = strings.ToLower(filepath.Ext(r.FileName))
+	r.ParentPath = path.Dir(ntfs.GetFullPath(ctx, entry))
+	r.FileSize = sizes[""]
+	r.HasAds = len(streams) > 0
+	r.NameType = strings.Join(types, ",")
+	r.SILtFN = si[0] != 0 && si[0] < fn[0]
+	r.USecZeros = wholeSeconds(si[0]) || wholeSeconds(si[1])
+	r.Created0x10, r.Created0x30 = ts(si[0]), ts(fn[0])
+	r.LastModified0x10, r.LastModified0x30 = ts(si[1]), ts(fn[1])
+	r.LastRecordChange0x10, r.LastRecordChange0x30 = ts(si[2]), ts(fn[2])
+	r.LastAccess0x10, r.LastAccess0x30 = ts(si[3]), ts(fn[3])
 
-func highlightToRecord(h *ntfs.MFTHighlight) *record {
-	name := h.FileName()
-	parent := ""
-	if full := h.FullPath(); full != "" {
-		parent = path.Dir(full)
+	records := []*record{r}
+	for _, name := range streams {
+		s := *r
+		s.FileName += ":" + name
+		s.Extension = strings.ToLower(filepath.Ext(s.FileName))
+		s.FileSize = sizes[name]
+		s.IsDirectory = false
+		records = append(records, &s)
 	}
-	return &record{
-		EntryNumber:           h.EntryNumber,
-		SequenceNumber:        h.SequenceNumber,
-		InUse:                 h.InUse,
-		ParentEntryNumber:     h.ParentEntryNumber,
-		ParentSequenceNumber:  h.ParentSequenceNumber,
-		ParentPath:            parent,
-		FileName:              name,
-		Extension:             strings.ToLower(filepath.Ext(name)),
-		FileSize:              h.FileSize,
-		ReferenceCount:        h.ReferenceCount,
-		IsDirectory:           h.IsDir,
-		HasAds:                h.HasADS,
-		NameType:              h.FileNameTypes(),
-		SiFlags:               h.SIFlags,
-		SILtFN:                h.SI_Lt_FN,
-		USecZeros:             h.USecZeros,
-		LogfileSequenceNumber: h.LogFileSeqNum,
-		Created0x10:           tstamp.RFC3339Nano(h.Created0x10),
-		Created0x30:           tstamp.RFC3339Nano(h.Created0x30),
-		LastModified0x10:      tstamp.RFC3339Nano(h.LastModified0x10),
-		LastModified0x30:      tstamp.RFC3339Nano(h.LastModified0x30),
-		LastRecordChange0x10:  tstamp.RFC3339Nano(h.LastRecordChange0x10),
-		LastRecordChange0x30:  tstamp.RFC3339Nano(h.LastRecordChange0x30),
-		LastAccess0x10:        tstamp.RFC3339Nano(h.LastAccess0x10),
-		LastAccess0x30:        tstamp.RFC3339Nano(h.LastAccess0x30),
-	}
+	return records
 }
+
+// displayName picks the long name of a file out of its names.
+func displayName(names, types []string) string {
+	for i, t := range types {
+		if t == "Win32" || t == "DOS+Win32" || t == "POSIX" {
+			return names[i]
+		}
+	}
+	return names[len(names)-1]
+}
+
+// macb reads the four times that lie one behind the other from off on.
+func macb(r io.ReaderAt, off int64) []uint64 {
+	times := make([]uint64, 4)
+	for i := range times {
+		times[i] = ntfs.ParseUint64(r, off+8*int64(i))
+	}
+	return times
+}
+
+// ts renders a FILETIME as RFC3339 UTC, or "" when zero (a null time is honest; a
+// fabricated epoch is not).
+func ts(ft uint64) string {
+	if ft == 0 {
+		return ""
+	}
+	const epochGap = 11644473600 // seconds from 1601 to 1970
+	return tstamp.RFC3339Nano(time.Unix(int64(ft/10_000_000)-epochGap, int64(ft%10_000_000)*100))
+}
+
+// wholeSeconds tells a time without a fraction, as tools that forge times set it.
+func wholeSeconds(ft uint64) bool { return ft != 0 && ft%10_000_000 == 0 }
 
 // emitter writes one record, JSONL or CSV.
 type emitter struct {
@@ -177,21 +244,35 @@ func parseFile(p string, recordSize, clusterSize int64, e *emitter) (int, error)
 	if err != nil {
 		return 0, err
 	}
-	return parseReaderAt(f, st.Size(), recordSize, clusterSize, e)
+	return parseReaderAt(p, f, st.Size(), recordSize, clusterSize, e)
 }
 
 // parseReaderAt streams every MFT entry in a $MFT of the given byte size through
 // `emit`, returning the number of entries emitted. go-ntfs needs random access,
 // so the source is an io.ReaderAt — an *os.File for -f/-d, a *bytes.Reader for a
-// buffered tar entry under --tar.
-func parseReaderAt(r io.ReaderAt, size, recordSize, clusterSize int64, e *emitter) (int, error) {
+// buffered tar entry under --tar; name is what the messages call it.
+func parseReaderAt(name string, r io.ReaderAt, size, recordSize, clusterSize int64, e *emitter) (int, error) {
+	if recordSize <= 0 {
+		return 0, fmt.Errorf("record size %d", recordSize)
+	}
+	table := ntfsguard.NewTable(r, recordSize)
+	ctx := ntfs.GetNTFSContextFromRawMFT(table, clusterSize, recordSize)
+	defer ctx.Close()
 	n := 0
-	ch := ntfs.ParseMFTFile(context.Background(), r, size, clusterSize, recordSize)
-	for h := range ch {
-		if err := e.emit(highlightToRecord(h)); err != nil {
-			return n, err
+	for id := int64(0); id*recordSize < size; id++ {
+		entry, err := ctx.GetMFT(id)
+		if err != nil {
+			continue // never used, or torn
 		}
-		n++
+		for _, rec := range fileRecords(ctx, entry) {
+			if err := e.emit(rec); err != nil {
+				return n, err
+			}
+			n++
+		}
+	}
+	if d := table.Damaged(); d > 0 {
+		fmt.Fprintf(os.Stderr, "gomft: WARNING %s: %d damaged file record(s); what is not sound in them is left out\n", name, d)
 	}
 	return n, nil
 }
@@ -247,16 +328,17 @@ func parseTarStream(r io.Reader, recordSize, clusterSize int64, e *emitter) (par
 		if hdr.Typeflag != tar.TypeReg {
 			continue // only regular files carry $MFT bytes
 		}
-		buf, readErr := io.ReadAll(tr)
+		magic := make([]byte, len(mftMagic))
+		if _, err := io.ReadFull(tr, magic); err != nil || !hasMFTMagic(magic) {
+			continue // pick the $MFT out of the stream by its FILE signature
+		}
+		buf, readErr := io.ReadAll(io.MultiReader(bytes.NewReader(magic), tr))
 		if readErr != nil {
 			failed++
 			fmt.Fprintf(os.Stderr, "gomft: FAILED %s: read: %v\n", hdr.Name, readErr)
 			continue
 		}
-		if !hasMFTMagic(buf) {
-			continue // pick the $MFT out of the stream by its FILE signature
-		}
-		n, parseErr := parseReaderAt(bytes.NewReader(buf), int64(len(buf)), recordSize, clusterSize, e)
+		n, parseErr := parseReaderAt(hdr.Name, bytes.NewReader(buf), int64(len(buf)), recordSize, clusterSize, e)
 		if parseErr != nil {
 			failed++
 			fmt.Fprintf(os.Stderr, "gomft: FAILED %s: %v\n", hdr.Name, parseErr)

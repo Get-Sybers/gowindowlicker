@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
+
+	batch "github.com/Get-Sybers/gopinfo/framework"
 )
 
 func stageFile(t *testing.T, path, body string) {
@@ -26,6 +30,38 @@ func lineCount(t *testing.T, path string) int {
 	return bytes.Count(bytes.TrimRight(b, "\n"), []byte("\n")) + 1
 }
 
+// A panic in the parser of one file is the failure of that file, by its name, and the
+// others are read.
+func TestRunFlatContainsAPanic(t *testing.T) {
+	in, out := t.TempDir(), t.TempDir()
+	bad, good := filepath.Join(in, "bad"), filepath.Join(in, "good")
+	tool := batch.Tool{
+		Name:     "goboom",
+		Formats:  []string{"json"},
+		Discover: func(*batch.Config) ([]string, error) { return []string{bad, good}, nil },
+		Process: func(_ *batch.Config, item, _ string, w io.Writer) (int, error) {
+			if _, err := io.WriteString(w, "{}\n"); item != bad {
+				return 1, err
+			}
+			panic("index out of range")
+		},
+	}
+	var buf bytes.Buffer
+	code := runFlat(tool, batch.Options{}, env(map[string]string{"GOBOOM_INPUT_DIR": in}), nil,
+		out, t.TempDir(), "", "asset", map[string]bool{}, &buf)
+	var sum batch.Summary
+	if err := json.Unmarshal(buf.Bytes(), &sum); err != nil {
+		t.Fatalf("%v: %s", err, buf.String())
+	}
+	if code != 3 || sum.Processed != 1 || len(sum.Failures) != 1 ||
+		sum.Failures[0] != (batch.Failure{Item: bad, Error: "its parser broke: index out of range"}) {
+		t.Errorf("exit %d, %+v", code, sum)
+	}
+	if n := lineCount(t, filepath.Join(out, "asset.jsonl")); n != 1 {
+		t.Errorf("%d records, want that of the good file", n)
+	}
+}
+
 // mergeFlat collapses the runtime's per-item tree into one <out>/<assetID>.jsonl:
 // the first touch of a final file this run truncates, a later same-asset pass
 // appends (two acquisitions of one disk merge), and a fresh run rebuilds.
@@ -38,7 +74,7 @@ func TestMergeFlat(t *testing.T) {
 	t1 := t.TempDir()
 	stageFile(t, filepath.Join(t1, "a", "gorb.jsonl"), "{\"n\":1}\n")
 	stageFile(t, filepath.Join(t1, "b", "gorb.jsonl"), "{\"n\":2}\n")
-	outs, err := mergeFlat(t1, out, "WD-WX11A", opened)
+	outs, err := mergeFlat(t1, out, out, "WD-WX11A", opened)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +88,7 @@ func TestMergeFlat(t *testing.T) {
 	// pass 2, same asset id: appends — the second acquisition merges, not clobbers
 	t2 := t.TempDir()
 	stageFile(t, filepath.Join(t2, "c", "gorb.jsonl"), "{\"n\":3}\n")
-	if _, err := mergeFlat(t2, out, "WD-WX11A", opened); err != nil {
+	if _, err := mergeFlat(t2, out, out, "WD-WX11A", opened); err != nil {
 		t.Fatal(err)
 	}
 	if n := lineCount(t, final); n != 3 {
@@ -60,7 +96,7 @@ func TestMergeFlat(t *testing.T) {
 	}
 
 	// a fresh run (new opened set) truncates and rebuilds to the same content
-	if _, err := mergeFlat(t2, out, "WD-WX11A", map[string]bool{}); err != nil {
+	if _, err := mergeFlat(t2, out, out, "WD-WX11A", map[string]bool{}); err != nil {
 		t.Fatal(err)
 	}
 	if n := lineCount(t, final); n != 1 {
@@ -74,7 +110,7 @@ func TestMergeFlatIgnoresPartAndEmpty(t *testing.T) {
 	// a crashed item the runtime did not rename is not merged
 	tp := t.TempDir()
 	stageFile(t, filepath.Join(tp, "x", "gorb.jsonl.part"), "{\"torn\":true}\n")
-	outs, err := mergeFlat(tp, out, "ASSET", map[string]bool{})
+	outs, err := mergeFlat(tp, out, out, "ASSET", map[string]bool{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +122,7 @@ func TestMergeFlatIgnoresPartAndEmpty(t *testing.T) {
 	}
 
 	// an empty temp (the parser matched nothing) writes nothing
-	if outs, err := mergeFlat(t.TempDir(), out, "ASSET", map[string]bool{}); err != nil || len(outs) != 0 {
+	if outs, err := mergeFlat(t.TempDir(), out, out, "ASSET", map[string]bool{}); err != nil || len(outs) != 0 {
 		t.Fatalf("empty temp: outs=%v err=%v", outs, err)
 	}
 }
@@ -101,7 +137,7 @@ func TestMergeFlatPreservesNonJSONL(t *testing.T) {
 	stageFile(t, filepath.Join(tmp, "item1", "sum.csv"), "user,count\nx,3\n") // different schema
 	stageFile(t, filepath.Join(tmp, "item1", "goese.jsonl"), "{\"table\":\"srum\"}\n")
 
-	outs, err := mergeFlat(tmp, out, "WD-WX11A", map[string]bool{})
+	outs, err := mergeFlat(tmp, out, out, "WD-WX11A", map[string]bool{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,8 +1,8 @@
 // goprefetch — Linux-native Windows Prefetch parser for the DX_DFIR pipeline.
 //
-// Uses Velociraptor's go-prefetch, which carries a pure-Go LZXpress-Huffman
-// implementation, so XP-era through Win11 prefetch — MAM compressed included —
-// parse natively on Linux.
+// Uses Velociraptor's go-prefetch, with gomount's LZXPRESS Huffman decoder in
+// front, so XP-era through Win11 prefetch — MAM compressed included — parse
+// natively on Linux.
 //
 // Output is JSONL (one object per .pf) or CSV. Field notes:
 // Executable/RunCount/LastRun/PreviousRunN/FilesAccessed/Hash/Version carry
@@ -29,7 +29,6 @@ package prefetch
 
 import (
 	"archive/tar"
-	"bytes"
 	"encoding/csv"
 	"encoding/json"
 	"flag"
@@ -43,9 +42,8 @@ import (
 	"strings"
 	"time"
 
-	prefetch "www.velocidex.com/golang/go-prefetch"
-
 	batch "github.com/Get-Sybers/gopinfo/framework"
+	"github.com/Get-Sybers/gopinfo/tstamp"
 	"github.com/Get-Sybers/gowindowlicker/origin"
 )
 
@@ -111,38 +109,46 @@ func batchProcess(cfg *batch.Config, item, _ string, w io.Writer) (int, error) {
 	return 1, json.NewEncoder(w).Encode(rec)
 }
 
-// parseReader parses one prefetch file from r, tagging the record with name as
-// its SourceFilename and mod as its SourceModified (mod is dropped when zero).
-// go-prefetch reads via io.ReaderAt, so callers with a sequential stream (the
-// --tar path) buffer the entry into a bytes.Reader first — prefetch files are
-// small, so the whole file lives in memory anyway.
-func parseReader(r io.ReaderAt, name string, mod time.Time) (*record, error) {
-	info, err := prefetch.LoadPrefetch(r)
+// parseBytes parses one prefetch file, tagging the record with name as its
+// SourceFilename and mod as its SourceModified (mod is dropped when zero). What is
+// missing of a damaged file goes to stderr. It changes b.
+func parseBytes(b []byte, name string, mod time.Time) (*record, error) {
+	info, damage, err := load(b)
 	if err != nil {
 		return nil, err
+	}
+	if damage != "" {
+		fmt.Fprintf(os.Stderr, "goprefetch: WARNING %s: %s\n", name, damage)
 	}
 
 	rec := &record{
 		SourceFilename: name,
+		SourceModified: tstamp.RFC3339Nano(mod.Truncate(time.Second)),
 		Executable:     info.Executable,
 		Path:           info.Path,
 		Hash:           info.Hash,
 		Version:        info.Version,
 		FileSize:       info.FileSize,
 		RunCount:       info.RunCount,
-		FilesAccessed:  info.FilesAccessed,
+		FilesAccessed:  []string{},
 	}
-	if !mod.IsZero() {
-		rec.SourceModified = mod.UTC().Format(time.RFC3339)
+	for _, f := range info.FilesAccessed {
+		if f != "" {
+			rec.FilesAccessed = append(rec.FilesAccessed, f)
+		}
 	}
 
 	// go-prefetch returns run times newest-first for Win8+; normalise anyway.
 	runs := append([]time.Time(nil), info.LastRunTimes...)
 	sort.Slice(runs, func(i, j int) bool { return runs[i].After(runs[j]) })
-	if len(runs) > 0 {
-		rec.LastRun = runs[0].UTC().Format(time.RFC3339)
-		for _, t := range runs[1:] {
-			rec.PreviousRuns = append(rec.PreviousRuns, t.UTC().Format(time.RFC3339))
+	for _, t := range runs {
+		run := tstamp.RFC3339Nano(t)
+		switch {
+		case run == "": // never set, which go-prefetch takes for the year 60056
+		case rec.LastRun == "":
+			rec.LastRun = run
+		default:
+			rec.PreviousRuns = append(rec.PreviousRuns, run)
 		}
 	}
 	return rec, nil
@@ -159,7 +165,20 @@ func parseOne(path string) (*record, error) {
 	if st, err := f.Stat(); err == nil {
 		mod = st.ModTime()
 	}
-	return parseReader(f, path, mod)
+	b, err := readAll(f)
+	if err != nil {
+		return nil, err
+	}
+	return parseBytes(b, path, mod)
+}
+
+// readAll reads a whole prefetch file, or refuses one that is too large for that.
+func readAll(r io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, maxSize+1))
+	if err == nil && len(b) > maxSize {
+		err = fmt.Errorf("larger than the %d MB of a prefetch file", maxSize>>20)
+	}
+	return b, err
 }
 
 // parseTarStream reads a TAR archive from r and parses each *.pf entry with the
@@ -186,15 +205,13 @@ func parseTarStream(r io.Reader, emit func(*record) error, quiet bool) (parsed, 
 			continue // located by the .pf extension, exactly like the -d walk
 		}
 
-		// go-prefetch needs an io.ReaderAt; the tar entry reader is sequential,
-		// so buffer this one entry. tar.Reader bounds the read to the entry size.
-		buf, readErr := io.ReadAll(tr)
+		buf, readErr := readAll(tr)
 		if readErr != nil {
 			failed++
 			fmt.Fprintf(os.Stderr, "goprefetch: FAILED %s: %v\n", hdr.Name, readErr)
 			continue
 		}
-		rec, parseErr := parseReader(bytes.NewReader(buf), hdr.Name, hdr.ModTime)
+		rec, parseErr := parseBytes(buf, hdr.Name, hdr.ModTime)
 		if parseErr != nil {
 			failed++
 			fmt.Fprintf(os.Stderr, "goprefetch: FAILED %s: %v\n", hdr.Name, parseErr)

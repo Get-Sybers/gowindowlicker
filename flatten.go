@@ -20,17 +20,18 @@ import (
 
 	batch "github.com/Get-Sybers/gopinfo/framework"
 
+	"github.com/Get-Sybers/gowindowlicker/internal/contain"
 	"github.com/Get-Sybers/gowindowlicker/origin"
 )
 
 // runFlat runs one parser's batch runtime into a private temp OUT_DIR, then
 // collapses the result into one <outDir>/<assetID>.<ext> per evidence asset.
 // assetID comes from the stage manifest under scratch (disk_serial →
-// volume_guid → image_sha256), else fallback. started is the sweep-wide set of
-// final files already opened this run: the first touch truncates and a later
-// same-asset pass appends, so two acquisitions of one disk merge into one file
-// while a whole re-run rebuilds cleanly. The parser's summary line — its Outputs
-// rewritten to the flat file(s) — is written to stdout.
+// volume_guid → image_sha256), else fallback, the name of the image or host.
+// started is the sweep-wide set of final files already opened this run: the first
+// touch truncates and a later same-asset pass appends, so two acquisitions of one
+// disk merge into one file while a whole re-run rebuilds cleanly. The parser's
+// summary line — its Outputs rewritten to the flat file(s) — is written to stdout.
 func runFlat(t batch.Tool, o batch.Options, getenv func(string) string,
 	vals map[string]string, outDir, work, scratch, fallback string,
 	started map[string]bool, stdout io.Writer) int {
@@ -54,7 +55,7 @@ func runFlat(t batch.Tool, o batch.Options, getenv func(string) string,
 	shimVals["OUT_DIR"] = tmp
 
 	var buf bytes.Buffer
-	code := batch.Run(t, o, shimEnv(t, getenv, shimVals), &buf)
+	code := batch.Run(contained(t), o, shimEnv(t, getenv, shimVals), &buf)
 
 	var sum batch.Summary
 	if jerr := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &sum); jerr != nil {
@@ -63,7 +64,11 @@ func runFlat(t batch.Tool, o batch.Options, getenv func(string) string,
 		return code
 	}
 
-	outs, merr := mergeFlat(tmp, outDir, origin.AssetID(scratch, fallback), started)
+	itemDir := outDir
+	if scratch != "" {
+		itemDir = filepath.Join(outDir, fallback) // another image has files of the same paths
+	}
+	outs, merr := mergeFlat(tmp, outDir, itemDir, origin.AssetID(scratch, fallback), started)
 	if merr != nil {
 		sum.Status, sum.Exit, sum.Error = "config_error", 2, merr.Error()
 		code = 2
@@ -76,6 +81,21 @@ func runFlat(t batch.Tool, o batch.Options, getenv func(string) string,
 	return code
 }
 
+// contained makes a panic in the parser of one file the failure of that file: the
+// runtime counts it, names it in the summary, and goes on to the next.
+func contained(t batch.Tool) batch.Tool {
+	process := t.Process
+	t.Process = func(cfg *batch.Config, item, itemDir string, w io.Writer) (n int, err error) {
+		err = contain.Call(func() error {
+			var err error
+			n, err = process(cfg, item, itemDir, w)
+			return err
+		})
+		return n, err
+	}
+	return t
+}
+
 // mergeFlat concatenates every JSONL record file the runtime wrote under tmp
 // into one <outDir>/<assetID>.jsonl — the flattened lane file — in path order
 // for a deterministic result. .part files (a crashed item the runtime did not
@@ -84,9 +104,9 @@ func runFlat(t batch.Tool, o batch.Options, getenv func(string) string,
 // Non-JSONL output is NOT concatenable: a parser run in csv format
 // (<SUBTOOL>_FORMAT=csv) writes one file per item or per table, each with its
 // own header row and, across tables, disjoint schemas — raw-joining them would
-// be a malformed CSV. Those files are preserved verbatim under their relative
-// path instead, so a non-lane format stays valid (the documented lane is JSONL).
-func mergeFlat(tmp, outDir, assetID string, started map[string]bool) ([]string, error) {
+// be a malformed CSV. Those files are preserved verbatim under their relative path in
+// itemDir instead, so a non-lane format stays valid (the documented lane is JSONL).
+func mergeFlat(tmp, outDir, itemDir, assetID string, started map[string]bool) ([]string, error) {
 	var jsonl, other []string
 	err := filepath.WalkDir(tmp, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil || d.IsDir() {
@@ -128,7 +148,7 @@ func mergeFlat(tmp, outDir, assetID string, started map[string]bool) ([]string, 
 		if rerr != nil {
 			return nil, rerr
 		}
-		dst := filepath.Join(outDir, rel)
+		dst := filepath.Join(itemDir, rel)
 		if err := copyFile(p, dst); err != nil {
 			return nil, err
 		}

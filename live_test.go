@@ -11,11 +11,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	batch "github.com/Get-Sybers/gopinfo/framework"
 
 	"github.com/Get-Sybers/gowindowlicker/live"
 )
@@ -124,6 +127,33 @@ func TestSubtoolLive(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(work); len(entries) != 0 {
 		t.Fatalf("scratch left behind: %v", entries)
+	}
+}
+
+// Files that the collector could not read are missing in the records, and the summary
+// says so, whatever the parsers made of the others.
+func TestLiveReadInPart(t *testing.T) {
+	stubLiveCollect(t, nil)
+	whole := liveCollect
+	liveCollect = func(getenv func(string) string, work, drive string, sets []string) (string, error) {
+		scratch, _ := whole(getenv, work, drive, sets)
+		return scratch, errors.New("2 file(s) could not be read")
+	}
+	for args, prefix := range map[string]string{"": "GOWINDOWLICKER", "gorb": "GORB"} {
+		var buf bytes.Buffer
+		code := run(strings.Fields(args), env(map[string]string{
+			prefix + "_LIVE": "1", prefix + "_OUT_DIR": t.TempDir(), prefix + "_WORK_DIR": t.TempDir(), "GORE_BATCH": goreBatch(t),
+		}), &buf)
+		var sum struct {
+			Records, Failed int
+			Failures        []batch.Failure
+		}
+		if err := json.Unmarshal(buf.Bytes(), &sum); err != nil {
+			t.Fatalf("%v: %.400s", err, buf.String())
+		}
+		if code != 3 || sum.Records != 1 || sum.Failed != 1 || len(sum.Failures) != 1 || sum.Failures[0].Item != live.HostDir {
+			t.Errorf("%s: exit %d, %+v", prefix, code, sum)
+		}
 	}
 }
 

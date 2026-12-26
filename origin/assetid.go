@@ -84,16 +84,22 @@ func str(raw map[string]any, k string) string {
 	return ""
 }
 
+// maxName is the longest asset id, in bytes: file systems take 255 with the
+// extension, and a serial out of an image can be of any length.
+const maxName = 200
+
 // SanitizeName reduces an asset id to one filesystem-safe path component: the
 // volume GUID's braces, a serial's spaces and any separator collapse to '_',
 // and the dots of an image item name (mb.E01) are kept so the fallback reads
 // naturally. An empty or fully-stripped id yields "unknown" so a run never
-// writes to a bare ".jsonl".
+// writes to a bare ".jsonl"; a longer one than a file name can be is cut off.
 func SanitizeName(s string) string {
 	s = strings.TrimSpace(s)
 	var b strings.Builder
-	b.Grow(len(s))
 	for _, r := range s {
+		if b.Len() == maxName {
+			break
+		}
 		switch {
 		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r >= '0' && r <= '9',
 			r == '.', r == '-', r == '_':

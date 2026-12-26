@@ -83,18 +83,23 @@ gowindowlicker gorb
 How it works, and why it is sound for live response:
 
 - **Raw volume, read-only.** The artefact files are read from their on-disk
-  clusters through the raw NTFS volume (`\\.\C:`) with Velociraptor's
-  [go-ntfs](https://www.velocidex.com/golang/go-ntfs) — the same parser `gomft`
-  already uses — not through the file system. So the files Windows holds open
-  (the registry hives, `$MFT`, the `.evtx` logs, `SRUDB.dat`, each user's
-  `NTUSER.DAT`) are collected all the same, and the volume handle is opened for
-  read only: the evidence is never modified. No VSS, no external helper, no cgo
-  — it stays inside the one static binary.
+  clusters through the raw NTFS volume (`\\.\C:`) with
+  [gomount](https://github.com/Get-Sybers/gomount)'s NTFS reader — the one that
+  reads a disk image, on Velociraptor's
+  [go-ntfs](https://www.velocidex.com/golang/go-ntfs) — not through the file
+  system. So the files Windows holds open (the registry hives, `$MFT`, the
+  `.evtx` logs, `SRUDB.dat`, each user's `NTUSER.DAT`) are collected all the
+  same, those that Windows has compressed come out whole, and the volume handle
+  is opened for read only: the evidence is never modified. No VSS, no external
+  helper, no cgo — it stays inside the one static binary.
 - **Same shape as a disk image.** The sets are pulled into `WORK_DIR` with their
   volume-relative paths preserved, the ordinary batch loop runs over that
   scratch tree, records land under `<OUT_DIR>/<subtool>/live/…` (a sub-tool run:
   `<OUT_DIR>/live/…`), and the scratch is removed. Nothing is written back to
-  the host.
+  the host. A name on the volume that Windows itself would not give, such as
+  `..\..\a`, is changed to one that stays within the scratch tree
+  (`.._.._a#25`). What cannot be read, or not in full, is told on stderr, and the
+  run ends as partial (exit 3), as with a disk image.
 - **Administrator required.** Opening a raw volume needs elevation; without it
   the run ends with a config error saying so.
 - **Windows only.** On any other OS a live run is a clean config error — the
@@ -135,7 +140,9 @@ under `GOWINDOWLICKER_OUT_DIR`:
 
 `<asset-id>` is the strongest identifier the gomount stage manifest carries for
 the image — `disk_serial` → `volume_guid` → `image_sha256` — falling back to the
-image item name (a loose tree or live host: the host directory name). The
+image item name (a loose tree or live host: the host directory name). Images whose
+names fold to one (`a b.E01` and `a_b.E01`) have a hash of their path behind it, in a
+run over all of them as in one over each. The
 per-artefact source path lives in each row's `Origin.Path`, so collapsing the
 old `<image>/<item>/` nesting loses no provenance; two acquisitions of one disk
 share an `<asset-id>` and merge by appending. A disk-image sweep's summary gains
@@ -143,7 +150,8 @@ share an `<asset-id>` and merge by appending. A disk-image sweep's summary gains
 
 A non-JSONL format (`<SUBTOOL>_FORMAT=csv`) is **not** flattened: concatenating
 per-item/per-table CSVs would repeat headers and merge disjoint schemas, so those
-files keep their nested per-item layout instead.
+files keep their nested per-item layout instead, those of a disk image or a live host
+in a folder with its name.
 
 It prints **one** aggregate JSON summary line with every sub-tool's own
 summary embedded under `subtools` (plus the roll-up counters, `status`,
@@ -157,7 +165,7 @@ and writes as its own README declares.
 | 0 | success — every sub-run succeeded (or was already up-to-date) |
 | 1 | nothing produced — no sub-run found anything to parse |
 | 2 | config error — any sub-run hit a bad variable / missing input / unwritable output |
-| 3 | partial — work was produced but at least one item or sub-run failed |
+| 3 | partial — work was produced but at least one item or sub-run failed; `failures` names the item, also when its parser broke on it |
 
 Roll-up order: any config error → 2; else any partial → 3; else any work → 0;
 else 1.
@@ -183,7 +191,10 @@ GORB_INPUT_DIR=./in GORB_OUT_DIR=./out gowindowlicker gorb
 
 The shared batch runtime is imported from the published
 [`github.com/Get-Sybers/gopinfo`](https://github.com/Get-Sybers/gopinfo) module,
-not vendored here. Container images are built and documented separately in
+not vendored here. The NTFS reader of a live run, the checks of `$MFT` records and
+the decoder for compressed prefetch files are packages of
+[`github.com/Get-Sybers/gomount`](https://github.com/Get-Sybers/gomount).
+Container images are built and documented separately in
 [GoDFIR-toolz](https://github.com/Get-Sybers/GoDFIR-toolz).
 
 ## argv pass-through (debug only)

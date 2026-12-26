@@ -18,7 +18,7 @@
 //
 // Output columns: SourceName, FileType, FileName, FileSize, DeletedOn.
 // DeletedOn is rendered RFC3339 UTC (the pipeline consumes the field, not a
-// particular locale rendering).
+// particular locale rendering); "" when the record holds no such time.
 //
 // Input is one of three modes: -f parses a single file; -d scans a directory
 // recursively, picking the $I records out of the tree by header; --tar reads a
@@ -58,6 +58,7 @@ import (
 	"unicode/utf16"
 
 	batch "github.com/Get-Sybers/gopinfo/framework"
+	"github.com/Get-Sybers/gopinfo/tstamp"
 	"github.com/Get-Sybers/gowindowlicker/origin"
 )
 
@@ -125,8 +126,12 @@ func batchProcess(cfg *batch.Config, item, _ string, w io.Writer) (int, error) {
 }
 
 // filetimeToTime converts a Windows FILETIME (100-ns ticks since 1601-01-01 UTC)
-// to a Go UTC time. 11644473600 is the 1601→1970 epoch gap in seconds.
+// to a Go UTC time, zero for one that was never set. 11644473600 is the 1601→1970
+// epoch gap in seconds.
 func filetimeToTime(ft int64) time.Time {
+	if ft == 0 {
+		return time.Time{}
+	}
 	const ticksPerSecond = 10_000_000
 	const epochGap = 11644473600
 	secs := ft/ticksPerSecond - epochGap
@@ -149,7 +154,12 @@ func utf16leString(b []byte) string {
 }
 
 func parseOne(path string) (*record, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxRecordBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -220,15 +230,15 @@ func parseBytes(path string, data []byte) (*record, error) {
 		FileType:   "$I",
 		FileName:   name,
 		FileSize:   size,
-		DeletedOn:  filetimeToTime(deleted).Format(time.RFC3339),
+		DeletedOn:  tstamp.RFC3339Nano(filetimeToTime(deleted).Truncate(time.Second)),
 	}, nil
 }
 
-// maxRecordBytes bounds how much of a tar entry gorb reads once its 24-byte
+// maxRecordBytes bounds how much of a file or tar entry gorb reads once its 24-byte
 // header marks it as a $I record. A real $I is tiny (v1 is 544 bytes; a v2 is 28
 // bytes plus its UTF-16 path), so this cap is never reached by a genuine record —
-// it only stops a large unrelated entry that happens to open with a 1-or-2
-// version dword from being read whole.
+// it only stops a large unrelated one that happens to open with a 1-or-2 version
+// dword from being read whole.
 const maxRecordBytes = 1 << 20 // 1 MiB
 
 // parseTarStream reads a TAR archive from r — the stream `gomount stream` emits,

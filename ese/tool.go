@@ -48,7 +48,6 @@ import (
 	"unicode/utf16"
 
 	"github.com/Velocidex/ordereddict"
-	"www.velocidex.com/golang/go-ese/parser"
 
 	batch "github.com/Get-Sybers/gopinfo/framework"
 	"github.com/Get-Sybers/gowindowlicker/origin"
@@ -80,8 +79,19 @@ func safeName(table string) string {
 	if a := aliasFor(table); a != "" {
 		return a
 	}
-	r := strings.NewReplacer("{", "", "}", "", "/", "_", "\\", "_", " ", "_")
-	return r.Replace(table)
+	return origin.SanitizeName(strings.NewReplacer("{", "", "}", "").Replace(table))
+}
+
+// fileName is safeName for one of several tables: whatever they are called, no
+// two of them share a file.
+func fileName(table string, used map[string]bool) string {
+	base := safeName(table)
+	name := base
+	for n := 2; used[strings.ToLower(name)]; n++ {
+		name = fmt.Sprintf("%s-%d", base, n)
+	}
+	used[strings.ToLower(name)] = true
+	return name
 }
 
 type idEntry struct {
@@ -157,12 +167,12 @@ func asInt64(v interface{}) (int64, bool) {
 }
 
 // loadIdMap reads SruDbIdMapTable into IdIndex -> decoded entry, if present.
-func loadIdMap(cat *parser.Catalog) map[int64]idEntry {
-	if _, ok := cat.Tables.Get("SruDbIdMapTable"); !ok {
+func loadIdMap(db *database) map[int64]idEntry {
+	if db.table("SruDbIdMapTable") == nil {
 		return nil
 	}
 	m := make(map[int64]idEntry)
-	err := cat.DumpTable("SruDbIdMapTable", func(row *ordereddict.Dict) error {
+	err := db.dump("SruDbIdMapTable", func(row *ordereddict.Dict) error {
 		idx, ok1 := row.Get("IdIndex")
 		typ, ok2 := row.Get("IdType")
 		if !ok1 || !ok2 {
@@ -189,17 +199,9 @@ func loadIdMap(cat *parser.Catalog) map[int64]idEntry {
 	return m
 }
 
-func tableColumns(cat *parser.Catalog, name string) []string {
-	t, ok := cat.Tables.Get(name)
-	if !ok {
-		return nil
-	}
-	table, ok := t.(*parser.Table)
-	if !ok {
-		return nil
-	}
+func tableColumns(db *database, name string) []string {
 	var cols []string
-	for _, c := range table.Columns {
+	for _, c := range db.columns(name) {
 		cols = append(cols, c.Name)
 	}
 	return cols
@@ -215,7 +217,7 @@ func openOut(dir, name string) (io.WriteCloser, error) {
 	return os.Create(filepath.Join(dir, name))
 }
 
-func dumpTable(cat *parser.Catalog, table string, idMap map[int64]idEntry,
+func dumpTable(db *database, table, name string, idMap map[int64]idEntry,
 	jsonDir, csvDir, sourceDb string, st origin.Stamp) (int, error) {
 	enrich := func(row *ordereddict.Dict) {
 		if idMap == nil {
@@ -234,7 +236,6 @@ func dumpTable(cat *parser.Catalog, table string, idMap map[int64]idEntry,
 		}
 	}
 
-	name := safeName(table)
 	rows := 0
 
 	if csvDir != "" {
@@ -252,7 +253,7 @@ func dumpTable(cat *parser.Catalog, table string, idMap map[int64]idEntry,
 		if sourceDb != "" {
 			header = append(header, "SourceDb")
 		}
-		header = append(header, tableColumns(cat, table)...)
+		header = append(header, tableColumns(db, table)...)
 		if idMap != nil {
 			for _, extra := range []string{"AppIdName", "UserIdName"} {
 				for _, h := range header {
@@ -266,7 +267,7 @@ func dumpTable(cat *parser.Catalog, table string, idMap map[int64]idEntry,
 		if err := cw.Write(header); err != nil {
 			return 0, err
 		}
-		err = cat.DumpTable(table, func(row *ordereddict.Dict) error {
+		err = db.dump(table, func(row *ordereddict.Dict) error {
 			rows++
 			enrich(row)
 			out := make([]string, len(header))
@@ -298,7 +299,7 @@ func dumpTable(cat *parser.Catalog, table string, idMap map[int64]idEntry,
 		}
 	}()
 	enc := json.NewEncoder(w)
-	err = cat.DumpTable(table, func(row *ordereddict.Dict) error {
+	err = db.dump(table, func(row *ordereddict.Dict) error {
 		rows++
 		enrich(row)
 		out := ordereddict.NewDict()
@@ -396,13 +397,9 @@ func processDb(path, sourceDb, jsonDir, csvDir, tablesFlag string,
 	}
 	defer f.Close()
 
-	ctx, err := parser.NewESEContext(f)
+	db, err := openDatabase(f)
 	if err != nil {
-		return 0, fmt.Errorf("not a readable ESE database: %w", err)
-	}
-	cat, err := parser.ReadCatalog(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("catalog read failed: %w", err)
+		return 0, err
 	}
 
 	label := func(table string) string {
@@ -416,13 +413,13 @@ func processDb(path, sourceDb, jsonDir, csvDir, tablesFlag string,
 		if sourceDb != "" {
 			fmt.Println("== " + sourceDb)
 		}
-		for _, name := range cat.Tables.Keys() {
+		for _, name := range db.Tables.Keys() {
 			line := name
 			if a := aliasFor(name); a != "" {
 				line += " (" + a + ")"
 			}
 			fmt.Println(line)
-			fmt.Println("    " + strings.Join(tableColumns(cat, name), ", "))
+			fmt.Println("    " + strings.Join(tableColumns(db, name), ", "))
 		}
 		return 0, nil
 	}
@@ -430,7 +427,7 @@ func processDb(path, sourceDb, jsonDir, csvDir, tablesFlag string,
 	// Resolve the requested table set.
 	var selected []string
 	if tablesFlag == "" {
-		for _, name := range cat.Tables.Keys() {
+		for _, name := range db.Tables.Keys() {
 			if strings.HasPrefix(name, "MSys") {
 				continue
 			}
@@ -451,7 +448,7 @@ func processDb(path, sourceDb, jsonDir, csvDir, tablesFlag string,
 				resolved = guid
 			}
 			found := ""
-			for _, name := range cat.Tables.Keys() {
+			for _, name := range db.Tables.Keys() {
 				if strings.EqualFold(name, resolved) {
 					found = name
 					break
@@ -468,15 +465,17 @@ func processDb(path, sourceDb, jsonDir, csvDir, tablesFlag string,
 		}
 	}
 
-	idMap := loadIdMap(cat)
+	idMap := loadIdMap(db)
 	if idMap != nil && !quiet {
 		fmt.Fprintf(os.Stderr, "goese: %s: SRUM id map loaded (%d entries) — AppIdName/UserIdName enrichment on\n",
 			path, len(idMap))
 	}
 
 	failed := 0
+	used := map[string]bool{"goese": true} // the index of the tables
 	for _, table := range selected {
-		rows, err := dumpTable(cat, table, idMap, jsonDir, csvDir, sourceDb, st)
+		name := fileName(table, used)
+		rows, err := dumpTable(db, table, name, idMap, jsonDir, csvDir, sourceDb, st)
 		if err != nil {
 			failed++
 			fmt.Fprintf(os.Stderr, "goese: FAILED %s after %d rows: %v\n", label(table), rows, err)
@@ -490,8 +489,11 @@ func processDb(path, sourceDb, jsonDir, csvDir, tablesFlag string,
 			if csvDir != "" {
 				ext = ".csv"
 			}
-			onTable(table, safeName(table)+ext, rows)
+			onTable(table, name+ext, rows)
 		}
+	}
+	if db.pages.damaged > 0 {
+		fmt.Fprintf(os.Stderr, "goese: WARNING %s: %d damaged page(s); the values they do not hold are left out\n", path, db.pages.damaged)
 	}
 	return failed, nil
 }

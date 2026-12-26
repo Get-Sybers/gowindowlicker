@@ -47,10 +47,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/Get-Sybers/gopinfo/diskimage"
+	"github.com/Get-Sybers/gopinfo/toolkit"
 
 	batch "github.com/Get-Sybers/gopinfo/framework"
 
@@ -62,6 +64,7 @@ import (
 	"github.com/Get-Sybers/gowindowlicker/le"
 	"github.com/Get-Sybers/gowindowlicker/live"
 	"github.com/Get-Sybers/gowindowlicker/mft"
+	"github.com/Get-Sybers/gowindowlicker/origin"
 	"github.com/Get-Sybers/gowindowlicker/prefetch"
 	"github.com/Get-Sybers/gowindowlicker/rb"
 	"github.com/Get-Sybers/gowindowlicker/re"
@@ -211,18 +214,90 @@ func runSubOnImage(s sub, selected string, getenv func(string) string, stdout io
 		return def
 	}
 	in, out, work := get("INPUT_DIR", "/input"), get("OUT_DIR", "/output"), get("WORK_DIR", "/work")
+	images, names, err := selectImages(in, selected)
+	if err != nil {
+		return configErrorSummary(s.name, err, stdout)
+	}
+	name := names[images[0]]
+	scratch, partial := materialise(getenv, work, name.item, images[0], s.sets)
+	if scratch == "" {
+		return configErrorSummary(s.name, partial, stdout)
+	}
+	return runSubOnScratch(s, getenv, out, work, scratch, name.asset, images[0], partial, stdout)
+}
+
+// runSubOnScratch runs one parser over the scratch tree that was pulled from item, a disk
+// image or the live host, and removes the tree. partial is why some of item is missing in
+// it: the summary then says so, whatever the parser made of the rest.
+func runSubOnScratch(s sub, getenv func(string) string, out, work, scratch, asset, item string, partial error, stdout io.Writer) int {
+	defer os.RemoveAll(scratch)
+	var buf bytes.Buffer
+	code := runFlat(s.tool, batch.Options{Version: version, Contract: contractYML}, getenv,
+		map[string]string{"INPUT_DIR": scratch, "IMAGE": "", "LIVE": ""},
+		out, work, scratch, asset, map[string]bool{}, &buf)
+	var sum batch.Summary
+	if partial == nil || json.Unmarshal(buf.Bytes(), &sum) != nil {
+		_, _ = stdout.Write(buf.Bytes())
+		return code
+	}
+	fmt.Fprintf(os.Stderr, "gowindowlicker %s: %v\n", s.name, partial)
+	sum.Failed++
+	sum.Failures = append(sum.Failures, batch.Failure{Item: item, Error: partial.Error()})
+	if sum.Exit < 2 { // all went well, or there was nothing for the parser
+		sum.Status, sum.Exit = "partial", 3
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(&sum)
+	return sum.Exit
+}
+
+// imageName is how a run calls a disk image.
+type imageName struct {
+	item  string // in the summary, and for its scratch tree
+	asset string // for its record files, where no identifier of the disk is known
+}
+
+// selectImages resolves the IMAGE setting to the images of a run, and names them so that
+// no two share a scratch tree or a record file: "a b.E01" and "a_b.E01" fold to one name.
+// Every image under the input counts, whether this run reads it or not, so an image has
+// the same name in a run of its own as in one over all.
+func selectImages(in, selected string) ([]string, map[string]imageName, error) {
 	images, err := diskimage.SelectedImages(in, selected)
 	if err != nil {
-		return configErrorSummary(s.name, err, stdout)
+		return nil, nil, err
 	}
-	scratch, err := materialise(getenv, work, images[0], s.sets)
+	all := diskimage.DiscoverImages(in)
+	for i, img := range images {
+		if slices.Contains(all, img) {
+			continue
+		}
+		if same := slices.IndexFunc(all, func(p string) bool { return sameFile(p, img) }); same >= 0 {
+			images[i] = all[same] // selected by another path
+		} else {
+			all = append(all, img) // one in a folder further down
+		}
+	}
+	items := diskimage.ImageItemNames(in, all)
+	assets := make(map[string]string, len(items))
+	for img, item := range items {
+		assets[img] = origin.SanitizeName(item)
+	}
+	toolkit.SeparateNames(in, assets) // more characters fold to one there
+	names := make(map[string]imageName, len(items))
+	for img, item := range items {
+		names[img] = imageName{item: item, asset: assets[img]}
+	}
+	return images, names, nil
+}
+
+func sameFile(a, b string) bool {
+	x, err := os.Stat(a)
 	if err != nil {
-		return configErrorSummary(s.name, err, stdout)
+		return false
 	}
-	defer os.RemoveAll(scratch)
-	return runFlat(s.tool, batch.Options{Version: version, Contract: contractYML}, getenv,
-		map[string]string{"INPUT_DIR": scratch, "IMAGE": ""},
-		out, work, scratch, diskimage.ImageItemName(in, images[0]), map[string]bool{}, stdout)
+	y, err := os.Stat(b)
+	return err == nil && os.SameFile(x, y)
 }
 
 // runSubOnLive is one parser's batch mode over the LIVE host: its sets are
@@ -240,14 +315,11 @@ func runSubOnLive(s sub, drive string, getenv func(string) string, stdout io.Wri
 		return def
 	}
 	out, work := get("OUT_DIR", "/output"), get("WORK_DIR", "/work")
-	scratch, err := liveCollect(getenv, work, drive, s.sets)
-	if err != nil {
-		return configErrorSummary(s.name, err, stdout)
+	scratch, partial := liveCollect(getenv, work, drive, s.sets)
+	if scratch == "" {
+		return configErrorSummary(s.name, partial, stdout)
 	}
-	defer os.RemoveAll(scratch)
-	return runFlat(s.tool, batch.Options{Version: version, Contract: contractYML}, getenv,
-		map[string]string{"INPUT_DIR": scratch, "IMAGE": "", "LIVE": ""},
-		out, work, scratch, live.HostDir, map[string]bool{}, stdout)
+	return runSubOnScratch(s, getenv, out, work, scratch, live.HostDir, live.HostDir, partial, stdout)
 }
 
 // runSubBatch is one parser's plain env-driven batch mode — no image, no live:
@@ -324,23 +396,27 @@ func runLick(getenv func(string) string, stdout io.Writer) int {
 	// <OUT_DIR>/<subtool>/<host>/ (the loose tree writes directly under
 	// <subtool>/). Live and images are mutually exclusive: the live host is one
 	// source to run ON, not a tree holding images.
-	type pass struct{ in, host, scratch string }
+	type pass struct{ in, host, asset, scratch string }
 	var passes []pass
 	sawOK, sawPartial, sawConfig := false, false, false
 
 	if liveSel := get("LIVE", ""); liveSel != "" {
 		scratch, err := liveCollect(getenv, work, liveSel, sweepSets)
 		if err != nil {
-			sum.Status, sum.Exit = "config_error", 2
-			sum.Failures = []batch.Failure{{Item: "live", Error: err.Error()}}
+			sum.Failures = []batch.Failure{{Item: live.HostDir, Error: err.Error()}}
 			fmt.Fprintf(os.Stderr, "gowindowlicker: live: %v\n", err)
-			return writeLick(sum, started, stdout)
+			if scratch == "" {
+				sum.Status, sum.Exit = "config_error", 2
+				return writeLick(sum, started, stdout)
+			}
+			sum.Failed++
+			sawPartial = true // some of its artefacts are there
 		}
 		sum.Live = true
-		passes = append(passes, pass{in: scratch, host: live.HostDir, scratch: scratch})
+		passes = append(passes, pass{in: scratch, host: live.HostDir, asset: live.HostDir, scratch: scratch})
 	} else {
 		selected := get("IMAGE", "")
-		images, err := diskimage.SelectedImages(in, selected)
+		images, names, err := selectImages(in, selected)
 		if err != nil {
 			sum.Status, sum.Exit = "config_error", 2
 			sum.Failures = []batch.Failure{{Item: selected, Error: err.Error()}}
@@ -348,34 +424,32 @@ func runLick(getenv func(string) string, stdout io.Writer) int {
 			return writeLick(sum, started, stdout)
 		}
 		if selected == "" {
-			passes = append(passes, pass{in: in})
+			passes = append(passes, pass{in: in, asset: filepath.Base(in)})
 		}
 		for _, img := range images {
-			host := diskimage.ImageItemName(in, img)
-			scratch, err := materialise(getenv, work, img, sweepSets)
+			name := names[img]
+			scratch, err := materialise(getenv, work, name.item, img, sweepSets)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "gowindowlicker: %s: %v\n", host, err)
+				fmt.Fprintf(os.Stderr, "gowindowlicker: %s: %v\n", name.item, err)
 				sum.Failed++
 				sum.Failures = append(sum.Failures, batch.Failure{Item: img, Error: err.Error()})
 				sawPartial = true
-				continue
 			}
-			sum.Images = append(sum.Images, host)
-			passes = append(passes, pass{in: scratch, host: host, scratch: scratch})
+			if scratch == "" {
+				continue // else some of its artefacts are there
+			}
+			sum.Images = append(sum.Images, name.item)
+			passes = append(passes, pass{in: scratch, host: name.item, asset: name.asset, scratch: scratch})
 		}
 	}
 
 	opened := map[string]bool{} // final files opened this sweep: first touch truncates, a later same-asset pass appends
 	for _, p := range passes {
-		assetFallback := p.host
-		if assetFallback == "" {
-			assetFallback = filepath.Base(p.in)
-		}
 		for _, s := range subs {
 			var buf bytes.Buffer
 			code := runFlat(s.tool, batch.Options{Version: version, Contract: contractYML}, getenv,
 				map[string]string{"INPUT_DIR": p.in, "WORK_DIR": work, "FORCE": force, "LOG_LEVEL": level, "IMAGE": "", "LIVE": ""},
-				filepath.Join(out, s.name), work, p.scratch, assetFallback, opened, &buf)
+				filepath.Join(out, s.name), work, p.scratch, p.asset, opened, &buf)
 			var ss batch.Summary
 			if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &ss); err != nil {
 				ss = batch.Summary{Tool: s.name, Status: "config_error", Exit: code}

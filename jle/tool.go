@@ -49,6 +49,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -57,6 +58,8 @@ import (
 	"github.com/richardlehane/mscfb"
 
 	batch "github.com/Get-Sybers/gopinfo/framework"
+	"github.com/Get-Sybers/gopinfo/tstamp"
+	"github.com/Get-Sybers/gowindowlicker/internal/shelllink"
 	"github.com/Get-Sybers/gowindowlicker/origin"
 )
 
@@ -86,10 +89,10 @@ type record struct {
 }
 
 // dotnetDate renders a FILETIME-derived time in the record shape's
-// "/Date(ms)/" .NET-JSON form; ""
-// when zero.
+// "/Date(ms)/" .NET-JSON form; "" when it is none, as tstamp has it: .NET's own
+// calendar ends with the year 9999, too.
 func dotnetDate(t time.Time) string {
-	if t.IsZero() {
+	if tstamp.RFC3339Nano(t) == "" {
 		return ""
 	}
 	return fmt.Sprintf("/Date(%d)/", t.UnixMilli())
@@ -154,7 +157,8 @@ func utf16le(b []byte) string {
 // parseDestList parses a DestList stream (v1/v3/v4) into entries. Layout: a
 // 32-byte header, then per entry a fixed prefix (checksum, VolumeDroid, FileDroid,
 // Hostname, EntryNumber, ..., LastModified, PinStatus), a version-dependent gap,
-// then a uint16 path length and a UTF-16 path (+4 trailing bytes on v4).
+// then a uint16 path length and a UTF-16 path; on v3/v4 a property store follows,
+// its uint32 size first.
 func parseDestList(data []byte) ([]destEntry, error) {
 	if len(data) < 32 {
 		return nil, fmt.Errorf("DestList too small (%d bytes)", len(data))
@@ -171,7 +175,7 @@ func parseDestList(data []byte) ([]destEntry, error) {
 		// @0x38), Hostname(16 @0x48), EntryNumber(4 @0x58), unknown(4), float(4),
 		// LastModified FILETIME(8 @0x64), PinStatus(4 @0x6C). v1 then goes straight
 		// to the uint16 path length @0x70; v3/v4 insert unknown(4)+AccessCount(4
-		// @0x74)+unknown(8) and put the path length @0x80 (+4-byte tail after path).
+		// @0x74)+unknown(8) and put the path length @0x80 (+property store after path).
 		volDroid := data[off+8 : off+24]
 		fileDroid := data[off+24 : off+40]
 		host := strings.TrimRight(string(bytes.TrimRight(data[off+72:off+88], "\x00")), " ")
@@ -211,8 +215,13 @@ func parseDestList(data []byte) ([]destEntry, error) {
 		})
 		pos++
 		next := pathOff + nChars*2
-		if version == 4 {
-			next += 4 // v4 has a 4-byte "unknown" tail after the path
+		if version != 1 && next+4 <= len(data) {
+			store := int(binary.LittleEndian.Uint32(data[next : next+4]))
+			next += 4
+			if store > len(data)-next {
+				return entries, fmt.Errorf("DestList corrupt/truncated: the property store of entry %d has %d bytes, %d are left", pos, store, len(data)-next)
+			}
+			next += store
 		}
 		if next <= off {
 			return entries, fmt.Errorf("DestList corrupt: entry %d made no forward progress", pos)
@@ -229,24 +238,25 @@ func parseDestList(data []byte) ([]destEntry, error) {
 	return entries, nil
 }
 
-func readStream(r *mscfb.Reader, f *mscfb.File) []byte {
-	buf := make([]byte, f.Size)
-	n, _ := io.ReadFull(r, buf)
-	return buf[:n]
-}
+// maxSize bounds how much of a file is read as a jump list. Real ones have a few
+// MB at most; the cap only bounds the memory a file that merely carries the name
+// can take.
+const maxSize = 64 << 20 // 64 MiB
 
-// parseReader parses one AutomaticDestinations OLE compound file read through ra
-// and builds the record. ra is an *os.File on disk (-f/-d) or a *bytes.Reader over
-// a buffered tar entry (--tar); mscfb.New needs an io.ReaderAt, which both satisfy.
-// sourceFile is recorded verbatim as SourceFile, and its base name's stem is the
-// AppId (mapped to a friendly Description for well-known ids).
-func parseReader(ra io.ReaderAt, sourceFile string) (*record, error) {
-	doc, err := mscfb.New(ra)
+// parseBytes parses one AutomaticDestinations OLE compound file, read from disk
+// (-f/-d) or a tar entry (--tar), and builds the record. sourceFile is recorded
+// verbatim as SourceFile, and its base name's stem is the AppId (mapped to a
+// friendly Description for well-known ids).
+func parseBytes(data []byte, sourceFile string) (*record, error) {
+	doc, err := mscfb.New(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	var destListData []byte
-	lnkStreams := map[string][]byte{}
+	links := map[string]lnk.LnkFile{}
+	// The size of a stream is only a claim. No two streams share a sector, so
+	// together they never hold more than the file does.
+	left := int64(len(data))
 	for {
 		entry, err := doc.Next()
 		if errors.Is(err, io.EOF) {
@@ -255,11 +265,12 @@ func parseReader(ra io.ReaderAt, sourceFile string) (*record, error) {
 		if err != nil {
 			return nil, fmt.Errorf("mscfb enumerate: %w", err) // parse/IO failure → file fails
 		}
-		data := readStream(doc, entry)
+		stream, _ := io.ReadAll(io.LimitReader(doc, left)) // a cut-off stream counts for what it has
+		left -= int64(len(stream))
 		if strings.EqualFold(entry.Name, "DestList") {
-			destListData = data
-		} else {
-			lnkStreams[entry.Name] = data
+			destListData = stream
+		} else if l, err := shelllink.Read(stream); err == nil {
+			links[entry.Name] = l
 		}
 	}
 	if destListData == nil {
@@ -271,19 +282,15 @@ func parseReader(ra io.ReaderAt, sourceFile string) (*record, error) {
 	}
 	// enrich CreatedOn from the numbered LNK stream (named by entry number, hex)
 	for i := range entries {
-		for _, cand := range []string{fmt.Sprintf("%d", entries[i].EntryNumber), fmt.Sprintf("%x", entries[i].EntryNumber)} {
-			if raw, ok := lnkStreams[cand]; ok {
-				if lf, err := lnk.Read(bytes.NewReader(raw), uint64(len(raw))); err == nil {
-					entries[i].CreatedOn = dotnetDate(lf.Header.CreationTime)
-					if entries[i].Path == "" {
-						local := lf.LinkInfo.LocalBasePathUnicode
-						if local == "" {
-							local = lf.LinkInfo.LocalBasePath
-						}
-						entries[i].Path = local
-					}
-				}
-				break
+		l, ok := links[strconv.FormatUint(uint64(entries[i].EntryNumber), 16)]
+		if !ok {
+			continue
+		}
+		entries[i].CreatedOn = dotnetDate(l.Header.CreationTime)
+		if entries[i].Path == "" {
+			entries[i].Path = l.LinkInfo.LocalBasePathUnicode
+			if entries[i].Path == "" {
+				entries[i].Path = l.LinkInfo.LocalBasePath
 			}
 		}
 	}
@@ -304,7 +311,11 @@ func parseOne(path string) (*record, error) {
 		return nil, err
 	}
 	defer fh.Close()
-	return parseReader(fh, path)
+	data, err := io.ReadAll(io.LimitReader(fh, maxSize))
+	if err != nil {
+		return nil, err
+	}
+	return parseBytes(data, path)
 }
 
 // isJumpList reports whether name is an AutomaticDestinations jump list, by the
@@ -382,13 +393,13 @@ func runTar(r io.Reader, enc *json.Encoder, quiet bool) int {
 		// Buffer this one entry: mscfb.New seeks within the OLE compound file, so
 		// it needs an io.ReaderAt. Jump lists are small OLE files and only one is
 		// held at a time, so memory stays bounded to a single file.
-		buf, err := io.ReadAll(tr)
+		buf, err := io.ReadAll(io.LimitReader(tr, maxSize))
 		if err != nil {
 			failed++
 			fmt.Fprintf(os.Stderr, "gojle: FAILED %s: read: %v\n", hdr.Name, err)
 			continue
 		}
-		rec, err := parseReader(bytes.NewReader(buf), hdr.Name)
+		rec, err := parseBytes(buf, hdr.Name)
 		if err != nil {
 			failed++
 			fmt.Fprintf(os.Stderr, "gojle: FAILED %s: %v\n", hdr.Name, err)

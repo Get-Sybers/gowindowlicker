@@ -9,8 +9,8 @@
 // no shell and no libc.
 //
 // SQLite needs a writable working area (journal/WAL/temp), but the pipeline
-// mounts the input read-only under a read-only rootfs. gowxt copies the DB (and
-// any -wal/-shm sidecars) into --work-dir (a writable tmpfs) and opens the copy,
+// mounts the input read-only under a read-only rootfs. gowxt copies the DB (with
+// what its -wal holds) into --work-dir (a writable tmpfs) and opens the copy,
 // falling back to an immutable read-only open when the work dir is not writable.
 //
 // Scope: the Activity table (the timeline's core). Columns derived from
@@ -29,14 +29,18 @@
 package wxt
 
 import (
+	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,9 +48,11 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite" // registers the sqlite driver for database/sql
+	"modernc.org/sqlite" // and registers the sqlite driver for database/sql
 
 	batch "github.com/Get-Sybers/gopinfo/framework"
+	"github.com/Get-Sybers/gopinfo/tstamp"
+	"github.com/Get-Sybers/gowindowlicker/internal/contain"
 	"github.com/Get-Sybers/gowindowlicker/origin"
 )
 
@@ -109,7 +115,7 @@ func unixTS(v interface{}) string {
 	if !ok {
 		return ""
 	}
-	return time.Unix(n, 0).UTC().Format(time.RFC3339)
+	return tstamp.RFC3339Nano(time.Unix(n, 0))
 }
 
 func asInt(v interface{}) (int64, bool) {
@@ -117,7 +123,7 @@ func asInt(v interface{}) (int64, bool) {
 	case int64:
 		return t, true
 	case float64:
-		return int64(t), true
+		return int64(t), math.Abs(t) < 1<<63
 	case []byte:
 		n, err := strconv.ParseInt(strings.TrimSpace(string(t)), 10, 64)
 		return n, err == nil
@@ -203,9 +209,9 @@ func firstStr(m map[string]interface{}, keys ...string) string {
 
 func durationOf(start, end interface{}) string {
 	// derive from the CONVERTED instants so a FILETIME-stored DB isn't off by ~1e7
-	s, ok1 := toEpochSeconds(start)
-	e, ok2 := toEpochSeconds(end)
-	if !ok1 || !ok2 || e < s {
+	s, _ := toEpochSeconds(start)
+	e, _ := toEpochSeconds(end)
+	if unixTS(start) == "" || unixTS(end) == "" || e < s {
 		return ""
 	}
 	total := e - s
@@ -213,49 +219,121 @@ func durationOf(start, end interface{}) string {
 }
 
 // openActivitiesDB opens the ActivitiesCache DB. Because the rootfs and input
-// are read-only but SQLite wants a writable working area, it copies the DB (and
-// any -wal/-shm sidecars) into workDir and opens the copy; if workDir is not
+// are read-only but SQLite wants a writable working area, it copies the DB (with
+// what its -wal holds) into workDir and opens the copy; if workDir is not
 // writable it falls back to an immutable read-only open (which cannot see an
 // un-checkpointed -wal, noted on stderr). Returns the DB and a cleanup func.
 func openActivitiesDB(path, workDir string) (*sql.DB, func(), error) {
-	cleanup := func() {}
-	dsn := ""
+	file, params, cleanup := path, readOnly, func() {}
 	if copied, err := copyForWork(path, workDir); err == nil {
-		dsn = "file:" + copied
-		cleanup = func() {
-			for _, suffix := range []string{"", "-wal", "-shm"} {
-				os.Remove(copied + suffix)
-			}
-		}
+		file, params = copied, ""
+		cleanup = func() { os.RemoveAll(filepath.Dir(copied)) }
 	} else {
 		fmt.Fprintf(os.Stderr, "gowxt: work dir %s not usable (%v); opening %s read-only immutable "+
 			"(an un-checkpointed -wal is not seen)\n", workDir, err, filepath.Base(path))
-		dsn = "file:" + path + "?mode=ro&immutable=1"
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openSound(file, params)
 	if err != nil {
-		cleanup()
-		return nil, func() {}, err
-	}
-	if err := db.Ping(); err != nil {
-		db.Close()
 		cleanup()
 		return nil, func() {}, err
 	}
 	return db, func() { db.Close(); cleanup() }, nil
 }
 
+// openSound opens a database file once checkSchema has found that SQLite can.
+func openSound(file, params string) (*sql.DB, error) {
+	if err := checkFile(file); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", fileURI(file, params))
+	if err != nil {
+		return nil, err
+	}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// readOnly are the parameters for a database that nothing may be written beside.
+const readOnly = "?mode=ro&immutable=1"
+
+// fileURI names a file to SQLite, with parameters. A % in its name, a ? or a # would
+// be taken for the URI's own, and another file opened: "a" for "a?.db".
+func fileURI(path, params string) string {
+	return "file:" + strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(path) + params
+}
+
+// copyForWork copies a database into a folder of its own, as one file: what its -wal
+// holds is written into it.
 func copyForWork(path, workDir string) (string, error) {
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		return "", err
 	}
-	dst := filepath.Join(workDir, filepath.Base(path))
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		if err := copyFile(path+suffix, dst+suffix); err != nil && suffix == "" {
-			return "", err // the main DB must copy; sidecars are best-effort
-		}
+	dir, err := os.MkdirTemp(workDir, "gowxt-")
+	if err != nil {
+		return "", err
+	}
+	dst := filepath.Join(dir, "ActivitiesCache.db")
+	if err = copyFile(path, dst); err == nil && copyFile(path+"-wal", dst+"-wal") == nil {
+		dst, err = settle(dst)
+	}
+	if err != nil {
+		os.RemoveAll(dir)
+		return "", err
 	}
 	return dst, nil
+}
+
+// settle writes a database and its -wal into one file beside it, for checkSchema to
+// see what SQLite will. A backup copies the pages without reading the schema first.
+func settle(path string) (string, error) {
+	size, err := sizeOf(path)
+	if err != nil {
+		return "", err
+	}
+	db, err := sql.Open("sqlite", fileURI(path, ""))
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	settled := path + "-settled"
+	err = conn.Raw(func(c any) error {
+		b, err := c.(interface {
+			NewBackup(uri string) (*sqlite.Backup, error)
+		}).NewBackup(fileURI(settled, ""))
+		if err != nil {
+			return err
+		}
+		more, err := b.Step(1)
+		if pages := int64(b.PageCount()); more && pages*512 > size {
+			err = fmt.Errorf("a database of %d pages in %d bytes", pages, size)
+		}
+		if more && err == nil {
+			_, err = b.Step(-1)
+		}
+		return errors.Join(err, b.Finish())
+	})
+	return settled, err
+}
+
+// sizeOf returns the size of a database with its -wal.
+func sizeOf(path string) (int64, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	size := st.Size()
+	if st, err := os.Stat(path + "-wal"); err == nil {
+		size += st.Size()
+	}
+	return size, nil
 }
 
 func copyFile(src, dst string) error {
@@ -273,26 +351,126 @@ func copyFile(src, dst string) error {
 	return err
 }
 
-// parseDB reads the Activity table and streams a record per row. SELECT * and a
-// by-name column map keeps it robust to Windows-version schema drift.
+// parseDB reads the Activity table and streams a record per row.
 func parseDB(path, workDir string, emit func(*record) error) (int, error) {
+	size, err := sizeOf(path)
+	if err != nil {
+		return 0, err
+	}
 	db, done, err := openActivitiesDB(path, workDir)
 	if err != nil {
 		return 0, err
 	}
 	defer done()
+	return readActivities(db, size, filepath.Base(path), emit)
+}
 
-	rows, err := db.Query("SELECT * FROM Activity")
+// checkFile is checkSchema for a file.
+func checkFile(path string) error {
+	f, err := os.Open(path)
 	if err != nil {
-		return 0, fmt.Errorf("no Activity table: %w", err)
+		return err
+	}
+	defer f.Close()
+	return checkSchema(f)
+}
+
+// checkSchema walks the pages of a database file that SQLite reads the schema from,
+// before all else. In a sound one no page is there twice. SQLite does not ask, and
+// follows pages that lead to the same ones again without end.
+func checkSchema(db io.ReaderAt) error {
+	head := make([]byte, 100) // of the file, which page 1 begins with
+	if _, err := db.ReadAt(head, 0); err != nil {
+		return fmt.Errorf("no database header: %w", err)
+	}
+	size := int64(binary.BigEndian.Uint16(head[16:]))
+	if size == 1 {
+		size = 1 << 16
+	}
+	if size < 512 {
+		return fmt.Errorf("no database has pages of %d bytes", size)
+	}
+	seen := map[uint32]bool{1: true}
+	for next := []uint32{1}; len(next) > 0; {
+		n := next[len(next)-1]
+		next = next[:len(next)-1]
+		page := make([]byte, size)
+		if _, err := db.ReadAt(page, (int64(n)-1)*size); err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		tree := page
+		if n == 1 {
+			tree = page[len(head):]
+		}
+		if tree[0] != 5 { // of an inner page; no other leads to more
+			continue
+		}
+		leads := []uint32{binary.BigEndian.Uint32(tree[8:])}
+		cells := int(binary.BigEndian.Uint16(tree[3:]))
+		for list := tree[12:]; cells > 0 && len(list) >= 2; list, cells = list[2:], cells-1 {
+			if at := int(binary.BigEndian.Uint16(list)); at+4 <= len(page) {
+				leads = append(leads, binary.BigEndian.Uint32(page[at:]))
+			}
+		}
+		for _, n := range leads {
+			if seen[n] {
+				return fmt.Errorf("the database is damaged: page %d is in its schema twice", n)
+			}
+			seen[n] = true
+			next = append(next, n)
+		}
+	}
+	return nil
+}
+
+// checkActivity refuses an Activity that is no plain table. A database is evidence and
+// may be made to harm: Activity can be a view that never ends, or have columns that
+// are computed, a gigabyte in each row.
+func checkActivity(db *sql.DB) error {
+	var kind string
+	err := db.QueryRow(`PRAGMA main.table_list("Activity")`).Scan(new(any), new(any), &kind, new(any), new(any), new(any))
+	if err != nil {
+		return fmt.Errorf("no Activity table: %w", err)
+	}
+	if kind != "table" {
+		return fmt.Errorf("the Activity of this database is a %s, not a table", kind)
+	}
+	rows, err := db.Query(`PRAGMA main.table_xinfo("Activity")`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		var hidden int
+		if err := rows.Scan(new(any), &name, new(any), new(any), new(any), new(any), &hidden); err != nil {
+			return err
+		}
+		if hidden != 0 {
+			return fmt.Errorf("column %q of the Activity table is computed", name)
+		}
+	}
+	return rows.Err()
+}
+
+// readActivities streams a record per row of the Activity table; size is that of the
+// database file, and src its name in the records. SELECT * and a by-name column map
+// keep it robust to Windows-version schema drift.
+func readActivities(db *sql.DB, size int64, src string, emit func(*record) error) (int, error) {
+	if err := checkActivity(db); err != nil {
+		return 0, err
+	}
+	rows, err := db.Query("SELECT * FROM main.Activity NOT INDEXED")
+	if err != nil {
+		return 0, err
 	}
 	defer rows.Close()
 	cols, err := rows.Columns()
 	if err != nil {
 		return 0, err
 	}
-	src := filepath.Base(path)
 	n := 0
+	left := 2 * size // text that is stored as UTF-16 grows
 	for rows.Next() {
 		vals := make([]interface{}, len(cols))
 		ptrs := make([]interface{}, len(cols))
@@ -302,40 +480,55 @@ func parseDB(path, workDir string, emit func(*record) error) (int, error) {
 		if err := rows.Scan(ptrs...); err != nil {
 			return n, err
 		}
+		left -= 4 // what a row takes at least
 		m := make(map[string]interface{}, len(cols))
 		for i, c := range cols {
 			m[c] = vals[i]
+			switch v := vals[i].(type) {
+			case string:
+				left -= int64(len(v))
+			case []byte:
+				left -= int64(len(v))
+			}
 		}
-		payload := asString(m["Payload"])
-		display, content := fromPayload(payload)
-		atype, _ := asInt(m["ActivityType"])
-		local, _ := asInt(m["IsLocalOnly"])
-		etag, _ := asInt(m["ETag"])
-		rec := &record{
-			SourceFile:       src,
-			Id:               guid(m["Id"]),
-			Executable:       execFromAppId(asString(m["AppId"])),
-			DisplayText:      display,
-			ContentInfo:      content,
-			ActivityType:     atype,
-			StartTime:        unixTS(m["StartTime"]),
-			EndTime:          unixTS(m["EndTime"]),
-			Duration:         durationOf(m["StartTime"], m["EndTime"]),
-			LastModified:     unixTS(m["LastModifiedTime"]),
-			ExpirationTime:   unixTS(m["ExpirationTime"]),
-			IsLocalOnly:      local,
-			PlatformDevice:   asString(m["PlatformDeviceId"]),
-			PackageIdHash:    asString(m["PackageIdHash"]),
-			ETag:             etag,
-			Payload:          payload,
-			ClipboardPayload: asString(m["ClipboardPayload"]),
+		if left < 0 {
+			// pages that lead to the same ones again, over and over
+			return n, errors.New("the database is damaged: it has more in its rows than in its file")
 		}
-		if err := emit(rec); err != nil {
+		if err := emit(activity(m, src)); err != nil {
 			return n, err
 		}
 		n++
 	}
 	return n, rows.Err()
+}
+
+// activity makes the record of one row, by the names of its columns.
+func activity(m map[string]interface{}, src string) *record {
+	payload := asString(m["Payload"])
+	display, content := fromPayload(payload)
+	atype, _ := asInt(m["ActivityType"])
+	local, _ := asInt(m["IsLocalOnly"])
+	etag, _ := asInt(m["ETag"])
+	return &record{
+		SourceFile:       src,
+		Id:               guid(m["Id"]),
+		Executable:       execFromAppId(asString(m["AppId"])),
+		DisplayText:      display,
+		ContentInfo:      content,
+		ActivityType:     atype,
+		StartTime:        unixTS(m["StartTime"]),
+		EndTime:          unixTS(m["EndTime"]),
+		Duration:         durationOf(m["StartTime"], m["EndTime"]),
+		LastModified:     unixTS(m["LastModifiedTime"]),
+		ExpirationTime:   unixTS(m["ExpirationTime"]),
+		IsLocalOnly:      local,
+		PlatformDevice:   asString(m["PlatformDeviceId"]),
+		PackageIdHash:    asString(m["PackageIdHash"]),
+		ETag:             etag,
+		Payload:          payload,
+		ClipboardPayload: asString(m["ClipboardPayload"]),
+	}
 }
 
 const sqliteMagic = "SQLite format 3\x00"
@@ -358,7 +551,11 @@ func looksLikeSQLite(path string) bool {
 // DBs and skip unrelated SQLite databases silently. Opens read-only+immutable so
 // it neither copies the file nor needs a work dir.
 func hasActivityTable(path string) bool {
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&immutable=1")
+	if err := checkFile(path); err != nil {
+		fmt.Fprintf(os.Stderr, "gowxt: skipping %s: %v\n", path, err)
+		return false
+	}
+	db, err := sql.Open("sqlite", fileURI(path, readOnly))
 	if err != nil {
 		return false
 	}
@@ -426,7 +623,7 @@ func batchDiscover(cfg *batch.Config) ([]string, error) {
 	}
 	var items []string
 	for _, p := range files {
-		if looksLikeSQLite(p) && hasActivityTable(p) {
+		if looksLikeSQLite(p) && contain.Keep(func() bool { return hasActivityTable(p) }) {
 			items = append(items, p)
 		}
 	}

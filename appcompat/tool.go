@@ -38,6 +38,7 @@
 package appcompat
 
 import (
+	"encoding/binary"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -49,12 +50,15 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"time"
 
 	"www.velocidex.com/golang/regparser"
 	"www.velocidex.com/golang/regparser/appcompatcache"
 
 	batch "github.com/Get-Sybers/gopinfo/framework"
 	"github.com/Get-Sybers/gopinfo/tstamp"
+	"github.com/Get-Sybers/gowindowlicker/internal/contain"
+	"github.com/Get-Sybers/gowindowlicker/internal/hive"
 	"github.com/Get-Sybers/gowindowlicker/origin"
 )
 
@@ -100,12 +104,12 @@ func looksLikeHive(p string) bool {
 }
 
 // currentControlSet reads HKLM\SYSTEM\Select\Current; defaults to 1 when absent.
-func currentControlSet(reg *regparser.Registry) int {
-	sel := reg.OpenKey("Select")
+func currentControlSet(h *hive.Hive) int {
+	sel := h.Key("Select")
 	if sel != nil {
 		for _, v := range sel.Values() {
-			if v.ValueName() == "Current" {
-				if d := v.ValueData(); d != nil && d.Uint64 > 0 {
+			if v.Name == "Current" {
+				if d := v.Data(); d.Uint64 > 0 {
 					return int(d.Uint64)
 				}
 			}
@@ -114,116 +118,92 @@ func currentControlSet(reg *regparser.Registry) int {
 	return 1
 }
 
-// appCompatCacheData returns the raw AppCompatCache REG_BINARY value bytes for
-// the given control set, or nil if the key/value is absent.
-func appCompatCacheData(reg *regparser.Registry, cs int) []byte {
-	key := fmt.Sprintf("ControlSet%03d\\Control\\Session Manager\\AppCompatCache", cs)
-	node := reg.OpenKey(key)
+// appCompatCacheData returns the AppCompatCache REG_BINARY value of the given
+// control set, or nil if the key/value is absent.
+func appCompatCacheData(h *hive.Hive, cs int) *regparser.ValueData {
+	node := h.Key(fmt.Sprintf("ControlSet%03d\\Control\\Session Manager\\AppCompatCache", cs))
 	if node == nil {
 		return nil
 	}
 	for _, v := range node.Values() {
-		if v.ValueName() == "AppCompatCache" {
-			if d := v.ValueData(); d != nil {
-				return d.Data
-			}
+		if v.Name == "AppCompatCache" {
+			return v.Data()
 		}
 	}
 	return nil
 }
 
-// parseReader reads the shimcache from an open registry hive; sourcePath is the
-// ORIGINAL committed-hive path recorded in the SourceFile column (even when the
-// recovered copy is what was parsed).
-func parseReader(reader io.ReaderAt, sourcePath string) ([]*record, error) {
-	reg, err := regparser.NewRegistry(reader)
-	if err != nil {
-		return nil, err
+// soundEntries cuts a cache value off before the first entry that is not all
+// there: one without room for its fixed fields, or with a path longer than the
+// entry. regparser would take both at their word, and entries of 14 bytes that
+// each claim a path of 64 KB make gigabytes out of a small value.
+func soundEntries(data []byte) []byte {
+	const fixed = 14 // bytes of an entry before its path
+	u32 := func(off int) int { return int(binary.LittleEndian.Uint32(data[off:])) }
+	if len(data) < 4 {
+		return data
 	}
-	cs := currentControlSet(reg)
-	data := appCompatCacheData(reg, cs)
-	if data == nil {
+	off := u32(0) // the size of the header
+	if off == 0 {
+		off = 0x80
+	}
+	for off+4 <= len(data) && (u32(off) == 0x73743030 || u32(off) == 0x73743031) { // "00ts", "10ts"
+		if off+fixed > len(data) || 2+int(binary.LittleEndian.Uint16(data[off+12:])) > u32(off+8) {
+			return data[:off]
+		}
+		off += 12 + u32(off+8)
+	}
+	return data
+}
+
+// parseCache reads the shimcache of a SYSTEM hive; sourcePath is the ORIGINAL
+// committed-hive path recorded in the SourceFile column (even when the recovered
+// copy is what was parsed).
+func parseCache(h *hive.Hive, sourcePath string) ([]*record, error) {
+	cs := currentControlSet(h)
+	value := appCompatCacheData(h, cs)
+	if value == nil {
 		return nil, errNoAppCompatCache
 	}
-	entries := appcompatcache.ParseValueData(data)
+	if len(value.Data) == 0 && value.Error != nil {
+		return nil, fmt.Errorf("AppCompatCache: %w", value.Error)
+	}
+	return cacheRecords(value.Data, cs, sourcePath), nil
+}
+
+// cacheRecords makes a record of every entry in the data of a cache value.
+func cacheRecords(data []byte, cs int, sourcePath string) []*record {
+	entries := appcompatcache.ParseValueData(soundEntries(data))
 	out := make([]*record, 0, len(entries))
 	for i, e := range entries {
 		out = append(out, &record{
-			ControlSet:          cs,
-			CacheEntryPosition:  i,
-			Path:                e.Name,
-			LastModifiedTimeUTC: tstamp.RFC3339Nano(e.Time),
+			ControlSet:         cs,
+			CacheEntryPosition: i,
+			Path:               e.Name,
+			// not e.Time, which is 1970 for an entry without a timestamp
+			LastModifiedTimeUTC: tstamp.RFC3339Nano(time.Unix(int64(e.Epoch), 0)),
 			SourceFile:          sourcePath,
 		})
 	}
-	return out, nil
+	return out
 }
 
-// recoverHive runs regparser.RecoverHive with its temp output steered into
-// workDir (via TMPDIR) and stdout muted (RecoverHive prints [info] lines to
-// stdout, which would corrupt JSONL-on-stdout). Returns the recovered *os.File.
-func recoverHive(hive *os.File, workDir string, logs []*os.File) (*os.File, error) {
-	oldTmp, had := os.LookupEnv("TMPDIR")
-	os.Setenv("TMPDIR", workDir)
-	defer func() {
-		if had {
-			os.Setenv("TMPDIR", oldTmp)
-		} else {
-			os.Unsetenv("TMPDIR")
-		}
-	}()
-	old := os.Stdout
-	if dn, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0); err == nil {
-		os.Stdout = dn
-		defer func() { os.Stdout = old; dn.Close() }()
-	}
-	return regparser.RecoverHive(hive, logs...)
-}
-
-// openHiveReader returns a reader for the hive to parse plus a cleanup func. If
-// SYSTEM.LOG1/.LOG2 sit alongside `path`, the dirty pages are replayed and the
-// RECOVERED copy is returned; otherwise (or on any replay problem) the committed
-// hive is returned with a one-line note. Never hard-fails on replay.
-func openHiveReader(path, workDir string, quiet bool) (io.ReaderAt, func(), error) {
-	committed, err := os.Open(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	var logs []*os.File
-	for _, ext := range []string{".LOG1", ".LOG2"} {
-		if lf, e := os.Open(path + ext); e == nil {
-			logs = append(logs, lf)
-		}
-	}
-	if len(logs) == 0 {
-		return committed, func() { committed.Close() }, nil
-	}
-	recovered, rerr := recoverHive(committed, workDir, logs)
-	for _, lf := range logs {
-		lf.Close()
-	}
-	if rerr != nil {
-		// committed is read via ReadAt (offset-based), so RecoverHive's io.Copy
-		// advancing its cursor does not affect reuse here.
-		if !quiet {
-			fmt.Fprintf(os.Stderr, "goappcompat: log replay failed for %s (%v); using committed hive\n", path, rerr)
-		}
-		return committed, func() { committed.Close() }, nil
-	}
-	committed.Close()
-	if !quiet {
-		fmt.Fprintf(os.Stderr, "goappcompat: replayed transaction logs for %s\n", path)
-	}
-	return recovered, func() { name := recovered.Name(); recovered.Close(); os.Remove(name) }, nil
-}
-
+// parseHive parses the hive at path. If SYSTEM.LOG1/.LOG2 sit alongside it, the
+// dirty pages are replayed into a copy under workDir and that is parsed;
+// otherwise (or on any replay problem) the committed hive is, with a one-line
+// note. Never hard-fails on replay.
 func parseHive(path, workDir string, quiet bool) ([]*record, error) {
-	reader, cleanup, err := openHiveReader(path, workDir, quiet)
+	h, err := hive.OpenFile(path, workDir, true)
 	if err != nil {
 		return nil, err
 	}
-	defer cleanup()
-	return parseReader(reader, path)
+	defer h.Close()
+	if h.Replayed && !quiet {
+		fmt.Fprintf(os.Stderr, "goappcompat: replayed transaction logs for %s\n", path)
+	}
+	recs, err := parseCache(h, path)
+	h.Warn("goappcompat", path)
+	return recs, err
 }
 
 type emitter struct {
@@ -291,16 +271,12 @@ var Tool = batch.Tool{
 // control set carries an AppCompatCache value, so batch discovery picks the
 // SYSTEM hive out of a tree by content rather than by name.
 func hasAppCompatCache(p string) bool {
-	f, err := os.Open(p)
+	h, err := hive.OpenFile(p, "", false)
 	if err != nil {
 		return false
 	}
-	defer f.Close()
-	reg, err := regparser.NewRegistry(f)
-	if err != nil {
-		return false
-	}
-	return appCompatCacheData(reg, currentControlSet(reg)) != nil
+	defer h.Close()
+	return appCompatCacheData(h, currentControlSet(h)) != nil
 }
 
 // batchDiscover walks the input tree and keeps every regf hive that holds an
@@ -312,7 +288,7 @@ func batchDiscover(cfg *batch.Config) ([]string, error) {
 	}
 	var items []string
 	for _, p := range files {
-		if looksLikeHive(p) && hasAppCompatCache(p) {
+		if looksLikeHive(p) && contain.Keep(func() bool { return hasAppCompatCache(p) }) {
 			items = append(items, p)
 		}
 	}

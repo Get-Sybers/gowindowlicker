@@ -8,8 +8,9 @@ byakugan's winevt/evtx maps consume — `EventId`, `Level`, `Provider`,
 `{"EventData":{"Data":[{"@Name","#text"}...]}}` form, or `{"UserData":...}`),
 plus `SourceFile` and a null `MapDescription`. Per-provider derived columns
 (`PayloadData1-6`) are not produced: byakugan reads the raw EventData, so
-absent fields are omitted, never faked. A torn chunk or an unrenderable record
-is dropped and counted on stderr; the rest of the log still parses.
+absent fields are omitted, never faked. A damaged or unrenderable record is
+dropped and counted on stderr, and so is what lies behind the tear in a torn
+chunk; the rest of the log still parses.
 
 A sub-tool of [`get-sybers/gowindowlicker`](../README.md), the Windows dozen
 as one binary: run as `gowindowlicker goevtx` with no further arguments it
