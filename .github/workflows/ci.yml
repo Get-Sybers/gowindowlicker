@@ -8,6 +8,8 @@
 # docs pass, unless `changes` said that nothing it depends on changed;
 # `verdict` holds every job to what the plan asked of it; `all_green`, the one
 # status check the ruleset requires, passes on that verdict.
+# After a merge, `release` tags and releases the version CHANGELOG.md names,
+# unless its tag is there.
 # Raise the BalrogsGate tag in every `uses:` line together.
 name: CI
 
@@ -39,7 +41,7 @@ concurrency:
 
 jobs:
   changes:
-    uses: Get-Sybers/BalrogsGate/.github/workflows/reusable-changes.yml@v0.2.0
+    uses: Get-Sybers/BalrogsGate/.github/workflows/reusable-changes.yml@v0.4.0
     permissions:
       contents: read
     with:
@@ -74,7 +76,7 @@ jobs:
         scripts/*
 
   lint:
-    uses: Get-Sybers/BalrogsGate/.github/workflows/reusable-lint.yml@v0.2.0
+    uses: Get-Sybers/BalrogsGate/.github/workflows/reusable-lint.yml@v0.4.0
     permissions:
       contents: read
     with:
@@ -86,7 +88,7 @@ jobs:
       skip-hooks: no-commit-to-branch,markdownlint-cli2,golangci-lint-config-verify,golangci-lint-fmt,golangci-lint-full
 
   docs:
-    uses: Get-Sybers/BalrogsGate/.github/workflows/reusable-docs.yml@v0.2.0
+    uses: Get-Sybers/BalrogsGate/.github/workflows/reusable-docs.yml@v0.4.0
     permissions:
       contents: read
 
@@ -97,7 +99,7 @@ jobs:
       - docs
     # Runs unless the plan said in so many words that it is not needed.
     if: needs.changes.outputs.run != 'false'
-    uses: Get-Sybers/BalrogsGate/.github/workflows/reusable-go.yml@v0.2.0
+    uses: Get-Sybers/BalrogsGate/.github/workflows/reusable-go.yml@v0.4.0
     permissions:
       contents: read
     with:
@@ -110,7 +112,7 @@ jobs:
       - lint
       - docs
       - go
-    uses: Get-Sybers/BalrogsGate/.github/workflows/reusable-all-green.yml@v0.2.0
+    uses: Get-Sybers/BalrogsGate/.github/workflows/reusable-all-green.yml@v0.4.0
     permissions:
       contents: none
     with:
@@ -132,3 +134,14 @@ jobs:
         env:
           VERDICT: ${{ needs.verdict.result }}
         run: test "$VERDICT" = success
+
+  # After a merge, and only once every check has passed on it. Adding a
+  # "## [X.Y.Z] - date" section to CHANGELOG.md in a pull request is what
+  # makes a release; the job does nothing while that version has its tag.
+  release:
+    needs:
+      - all_green
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: Get-Sybers/BalrogsGate/.github/workflows/reusable-release-version.yml@v0.4.0
+    permissions:
+      contents: write
