@@ -6,6 +6,15 @@ All notable changes are documented here, following
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-26
+
+### Changed
+
+- gopinfo is v0.7.1 (was v0.3.0). Nothing gowindowlicker uses of it changed.
+- CI calls BalrogsGate v0.5.0, which holds this repository to BalrogsGate's latest release.
+  Dependabot takes that release the next day, and the modules of Get-Sybers without its
+  seven days of waiting.
+
 ## [0.3.2] - 2026-12-26
 
 ### Added
@@ -126,7 +135,8 @@ this and the earlier tags.
 
 ## [0.1.0] - 2026-09-28
 
-[Unreleased]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.2.1...v0.3.0
