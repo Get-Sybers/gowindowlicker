@@ -6,6 +6,14 @@ All notable changes are documented here, following
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-26
+
+No record changes.
+
+### Changed
+
+- gomount is v0.7.1 (was v0.7.0). CI calls BalrogsGate v0.8.0 (was v0.7.0).
+
 ## [0.4.0] - 2026-12-26
 
 **Run every Windows case again.** Records were wrong or missing, and nothing said so:
@@ -240,7 +248,8 @@ this and the earlier tags.
 
 ## [0.1.0] - 2026-09-28
 
-[Unreleased]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Get-Sybers/gowindowlicker/compare/v0.3.1...v0.3.2
