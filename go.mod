@@ -3,7 +3,8 @@ module github.com/Get-Sybers/gowindowlicker
 go 1.27.5
 
 require (
-	github.com/Get-Sybers/gopinfo v0.7.1
+	github.com/Get-Sybers/gomount v0.7.0
+	github.com/Get-Sybers/gopinfo v0.8.1
 	github.com/Velocidex/ordereddict v0.0.0-20250821063524-02dc06e46238
 	github.com/parsiya/golnk v0.0.0-20260401090434-89c3c681a14a
 	github.com/richardlehane/mscfb v1.0.10
@@ -42,7 +43,7 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/richardlehane/msoleps v1.0.6 // indirect
 	github.com/rogpeppe/go-internal v1.16.0 // indirect
-	golang.org/x/text v0.42.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect

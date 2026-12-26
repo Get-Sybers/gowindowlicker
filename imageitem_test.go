@@ -9,12 +9,15 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Get-Sybers/gopinfo/diskimage"
+	batch "github.com/Get-Sybers/gopinfo/framework"
 )
 
 // gomountStub writes an executable that parses --out and stages the record
@@ -115,6 +118,165 @@ func TestSubtoolRunsOnImage(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(work); len(entries) != 0 {
 		t.Fatalf("scratch left behind: %v", entries)
+	}
+}
+
+// gomountOfImage writes a gomount that takes the image itself for the only artefact on
+// it, one in the Recycle Bin.
+func gomountOfImage(t *testing.T) string {
+	t.Helper()
+	stub := filepath.Join(t.TempDir(), "gomount")
+	script := `#!/bin/sh
+for image in "$@"; do :; done
+while [ $# -gt 0 ]; do
+  case "$1" in --out) out="$2" ;; esac
+  shift
+done
+mkdir -p "$out/\$Recycle.Bin/S-1-5-21-1"
+cp "$image" "$out/\$Recycle.Bin/S-1-5-21-1/\$IABCDEF.pdf"
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return stub
+}
+
+// Images whose names fold to one keep their evidence apart, and each is called the same
+// in a run of its own as in one over all.
+func TestImagesOfOneFoldedName(t *testing.T) {
+	stub := gomountOfImage(t)
+	in := t.TempDir()
+	images := []string{"a b.E01", "a_b.E01", "é.raw", "è.raw", "other.vmdk"}
+	for _, name := range images {
+		if err := os.WriteFile(filepath.Join(in, name), v2Record(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// files runs the tool and tells for each image which files have its record
+	files := func(args []string, prefix, image string) map[string]string {
+		t.Helper()
+		out := t.TempDir()
+		var buf bytes.Buffer
+		if code := run(args, env(map[string]string{
+			"GOMOUNT_BIN": stub, prefix + "_INPUT_DIR": in, prefix + "_OUT_DIR": out,
+			prefix + "_WORK_DIR": t.TempDir(), prefix + "_IMAGE": image, "GORE_BATCH": goreBatch(t),
+		}), &buf); code != 0 {
+			t.Fatalf("exit %d: %.400s", code, buf.String())
+		}
+		of := map[string]string{}
+		if err := filepath.WalkDir(out, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || d.Name() == filepath.Base(in)+".jsonl" { // that of the loose files
+				return err
+			}
+			b, err := os.ReadFile(p)
+			for line := range bytes.Lines(b) {
+				var r struct{ FileName string }
+				if err := json.Unmarshal(line, &r); err != nil {
+					t.Errorf("%s: %v", p, err)
+				}
+				of[r.FileName] += d.Name()
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return of
+	}
+
+	all := files(nil, "GOWINDOWLICKER", "")
+	owner := map[string]string{}
+	for _, image := range images {
+		file := all[image]
+		if before, taken := owner[file]; file == "" || taken {
+			t.Errorf("the record of %q is in %q, with that of %q", image, file, before)
+		}
+		owner[file] = image
+		for _, alone := range []map[string]string{
+			files(nil, "GOWINDOWLICKER", image), files([]string{"gorb"}, "GORB", image),
+			files([]string{"gorb"}, "GORB", in+"/./"+image), // by another path
+		} {
+			if len(alone) != 1 || alone[image] != file {
+				t.Errorf("alone, %q has %v, and %q in a run over all", image, alone, file)
+			}
+		}
+	}
+	if all["other.vmdk"] != "other.vmdk.jsonl" {
+		t.Errorf("an image that shares its name with none is called %q", all["other.vmdk"])
+	}
+}
+
+// CSV files are not merged. Those of two images have the same paths, and both are there.
+func TestImagesInCSV(t *testing.T) {
+	in, out := t.TempDir(), t.TempDir()
+	for _, name := range []string{"one.raw", "two.raw"} {
+		if err := os.WriteFile(filepath.Join(in, name), v2Record(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	if code := run(nil, env(map[string]string{
+		"GOMOUNT_BIN": gomountOfImage(t), "GOWINDOWLICKER_INPUT_DIR": in, "GOWINDOWLICKER_OUT_DIR": out,
+		"GOWINDOWLICKER_WORK_DIR": t.TempDir(), "GORE_BATCH": goreBatch(t), "GORB_FORMAT": "csv",
+	}), &buf); code != 0 {
+		t.Fatalf("exit %d: %.400s", code, buf.String())
+	}
+	for _, name := range []string{"one.raw", "two.raw"} {
+		b, err := os.ReadFile(filepath.Join(out, "gorb", name, "$Recycle.Bin_S-1-5-21-1_$IABCDEF.pdf", "gorb.csv"))
+		if err != nil || !strings.Contains(string(b), "$I,"+name+",") {
+			t.Errorf("%s: %q (%v)", name, b, err)
+		}
+	}
+}
+
+// gomount ends with 3 when it could not read all artefacts. What it could is parsed, and
+// the run says that some is missing; with nothing pulled the image has failed.
+func TestImageReadInPart(t *testing.T) {
+	in := t.TempDir()
+	if err := os.WriteFile(filepath.Join(in, "disk.raw"), v2Record("disk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args, prefix  string
+		processed     int // by gomount
+		records, exit int
+	}{
+		{"", "GOWINDOWLICKER", 1, 1, 3},
+		{"", "GOWINDOWLICKER", 0, 0, 3},
+		{"gorb", "GORB", 1, 1, 3},
+		{"gorb", "GORB", 0, 0, 2},
+		{"gole", "GOLE", 1, 0, 3}, // which finds nothing for itself
+	} {
+		stub := gomountOfImage(t)
+		script, err := os.ReadFile(stub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		script = fmt.Appendf(script, `echo '{"processed":%d,"failures":[{"item":"x","error":"2 file(s) failed"}],"exit":3}'
+exit 3
+`, tc.processed)
+		if err := os.WriteFile(stub, script, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		code := run(strings.Fields(tc.args), env(map[string]string{
+			"GOMOUNT_BIN": stub, tc.prefix + "_INPUT_DIR": in, tc.prefix + "_OUT_DIR": t.TempDir(),
+			tc.prefix + "_WORK_DIR": t.TempDir(), tc.prefix + "_IMAGE": "disk.raw", "GORE_BATCH": goreBatch(t),
+		}), &buf)
+		var sum struct {
+			Records, Exit int
+			Error         string
+			Failures      []batch.Failure
+		}
+		if err := json.Unmarshal(buf.Bytes(), &sum); err != nil {
+			t.Fatalf("%v: %.400s", err, buf.String())
+		}
+		said := sum.Error
+		for _, f := range sum.Failures {
+			said += f.Error
+		}
+		if code != tc.exit || sum.Exit != tc.exit || sum.Records != tc.records || !strings.Contains(said, "exit status 3") {
+			t.Errorf("%+v: exit %d, %+v", tc, code, sum)
+		}
 	}
 }
 

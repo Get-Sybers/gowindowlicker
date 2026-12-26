@@ -3,7 +3,8 @@
 Static Go binary on Velociraptor's `regparser` (and its `appcompatcache`
 subpackage). Reads the AppCompatCache (ShimCache) value from a SYSTEM hive and
 emits one record per entry — ControlSet, CacheEntryPosition, Path,
-LastModifiedTimeUTC, SourceFile — as JSONL or CSV. Executed/Duplicate state is
+LastModifiedTimeUTC (empty for an entry that Windows stored none for),
+SourceFile — as JSONL or CSV. Executed/Duplicate state is
 not emitted (regparser's shimcache parser does not expose it, so it is never
 faked). The parser targets the Win8.1/Win10+ cache layout; an older hive yields
 no entries rather than a mis-parse.

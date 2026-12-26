@@ -1,12 +1,13 @@
 # `gowindowlicker goprefetch` — Windows prefetch (`.pf`) parser
 
-Static Go binary on Velociraptor's `go-prefetch`, whose pure-Go
-LZXpress-Huffman implementation decompresses Win8+/Win10/Win11 MAM prefetch on
-any OS, so XP-era through Win11 `.pf` files parse natively on Linux. Each file
+Static Go binary on Velociraptor's `go-prefetch`, with gomount's LZXPRESS Huffman
+decoder in front that decompresses Win10/Win11 MAM prefetch on any OS, so XP-era
+through Win11 `.pf` files parse natively on Linux. Each file
 yields one record: `SourceFilename`, `SourceModified`, `Executable`, `Path`,
 `Hash`, `Version`, `FileSize`, `RunCount`, `LastRun`, `PreviousRuns`,
 `FilesAccessed`. Volume information blocks are not emitted (not exposed by
-the library).
+the library). Of a file that is damaged or cut off, the record has what is still
+there, and a line on stderr says what is missing.
 
 A sub-tool of [`get-sybers/gowindowlicker`](../README.md), the Windows dozen
 as one binary: run as `gowindowlicker goprefetch` with no further arguments it

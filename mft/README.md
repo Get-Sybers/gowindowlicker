@@ -3,7 +3,8 @@
 Static Go binary on Velociraptor's `go-ntfs`. Parses a raw `$MFT` and emits one
 record per entry — entry/sequence, parent reference, file name + extension,
 size, the `$STANDARD_INFORMATION` (0x10) and `$FILE_NAME` (0x30) MACB
-timestamps, flags and ADS — as JSONL or CSV. Fields go-ntfs does not expose
+timestamps, flags and ADS — as JSONL or CSV. An alternate data stream is a
+record of its own (`file:stream`) with its own size. Fields go-ntfs does not expose
 (ReparseTarget, SecurityId, ObjectId, ZoneId) are omitted, never faked. The
 `$MFT` is found by its `FILE` record signature, so a raw-mount `$MFT` and
 Plaso's `image_export` rename (`_MFT`) both parse.

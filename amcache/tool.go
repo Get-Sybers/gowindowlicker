@@ -46,6 +46,9 @@ import (
 	"www.velocidex.com/golang/regparser"
 
 	batch "github.com/Get-Sybers/gopinfo/framework"
+	"github.com/Get-Sybers/gopinfo/tstamp"
+	"github.com/Get-Sybers/gowindowlicker/internal/contain"
+	"github.com/Get-Sybers/gowindowlicker/internal/hive"
 	"github.com/Get-Sybers/gowindowlicker/origin"
 )
 
@@ -84,12 +87,10 @@ func (r *record) csvRow() []string {
 }
 
 // valueMap indexes a key's values by lower-cased name for easy lookup.
-func valueMap(node *regparser.CM_KEY_NODE) map[string]*regparser.ValueData {
+func valueMap(node *hive.Key) map[string]*regparser.ValueData {
 	m := map[string]*regparser.ValueData{}
 	for _, v := range node.Values() {
-		if d := v.ValueData(); d != nil {
-			m[strings.ToLower(v.ValueName())] = d
-		}
+		m[strings.ToLower(v.Name)] = v.Data()
 	}
 	return m
 }
@@ -119,7 +120,7 @@ func stripSHA1(fileID string) string {
 
 const amcacheKey = `Root\InventoryApplicationFile`
 
-func entryToRecord(sub *regparser.CM_KEY_NODE) *record {
+func entryToRecord(sub *hive.Key) *record {
 	m := valueMap(sub)
 	name := vstr(m, "Name")
 	full := vstr(m, "LowerCaseLongPath")
@@ -131,12 +132,8 @@ func entryToRecord(sub *regparser.CM_KEY_NODE) *record {
 		}
 		ext = strings.ToLower(filepath.Ext(base))
 	}
-	ts := ""
-	if ft := sub.LastWriteTime(); ft != nil && !ft.Time.IsZero() {
-		ts = ft.Time.UTC().Format("2006-01-02T15:04:05Z07:00")
-	}
 	return &record{
-		FileKeyLastWriteTimestamp: ts,
+		FileKeyLastWriteTimestamp: tstamp.RFC3339Nano(sub.LastWrite),
 		ProgramId:                 vstr(m, "ProgramId"),
 		SHA1:                      stripSHA1(vstr(m, "FileId")),
 		FullPath:                  full,
@@ -168,77 +165,44 @@ func (e *emitter) emit(r *record) error {
 	return e.enc.Encode(r)
 }
 
-// openHive opens the hive at `p` for reading. When sibling .LOG1/.LOG2 dirty-hive
-// transaction logs are present it replays them (regparser.RecoverHive) into a
-// recovered copy (written under $TMPDIR — the caller points that at --work-dir)
-// and returns that; otherwise it returns the committed hive. Returns a cleanup
-// to close (and delete any recovered copy), plus a note of which path was taken.
-// Replay is best-effort: on any failure it falls back to the committed hive.
-func openHive(p string) (*regparser.Registry, func(), string, error) {
-	hf, err := os.Open(p)
-	if err != nil {
-		return nil, nil, "", err
-	}
-	var logs []*os.File
-	for _, suffix := range []string{".LOG1", ".LOG2"} {
-		if lf, lerr := os.Open(p + suffix); lerr == nil {
-			logs = append(logs, lf)
-		}
-	}
-	if len(logs) > 0 {
-		recovered, rerr := regparser.RecoverHive(hf, logs...)
-		for _, lf := range logs {
-			lf.Close()
-		}
-		if rerr == nil {
-			hf.Close() // done with the committed hive; parse the recovered copy
-			reg, nerr := regparser.NewRegistry(recovered)
-			if nerr != nil {
-				recovered.Close()
-				os.Remove(recovered.Name())
-				return nil, nil, "", nerr
-			}
-			return reg, func() { recovered.Close(); os.Remove(recovered.Name()) },
-				"recovered via .LOG replay", nil
-		}
-		// replay failed — fall back to the committed hive, never hard-fail
-		reg, nerr := regparser.NewRegistry(hf)
-		if nerr != nil {
-			hf.Close()
-			return nil, nil, "", nerr
-		}
-		return reg, func() { hf.Close() },
-			fmt.Sprintf("committed (.LOG replay failed: %v)", rerr), nil
-	}
-	reg, nerr := regparser.NewRegistry(hf)
-	if nerr != nil {
-		hf.Close()
-		return nil, nil, "", nerr
-	}
-	return reg, func() { hf.Close() }, "committed (no .LOG files)", nil
-}
-
 // parseHive emits one record per InventoryApplicationFile entry in the hive at
 // `p`. `found` is true only when the hive actually holds the Amcache key — a
 // plain SYSTEM/SOFTWARE regf hive returns (0, false, ...) so callers don't count
-// it as an Amcache source.
-func parseHive(p string, e *emitter) (n int, found bool, note string, err error) {
-	reg, cleanup, note, err := openHive(p)
+// it as an Amcache source. Sibling .LOG1/.LOG2 are replayed into a copy under
+// workDir; `note` says whether that is what was read.
+func parseHive(p, workDir string, e *emitter) (n int, found bool, note string, err error) {
+	h, err := hive.OpenFile(p, workDir, true)
 	if err != nil {
-		return 0, false, note, err
+		return 0, false, "", err
 	}
-	defer cleanup()
-	root := reg.OpenKey(amcacheKey)
+	defer h.Close()
+	switch {
+	case h.Replayed:
+		note = "recovered via .LOG replay"
+	case h.ReplayErr != nil:
+		note = fmt.Sprintf("committed (.LOG replay failed: %v)", h.ReplayErr)
+	default:
+		note = "committed (no .LOG files)"
+	}
+	n, found, err = parseEntries(h, e)
+	h.Warn("goamcache", p)
+	return n, found, note, err
+}
+
+// parseEntries emits one record per InventoryApplicationFile entry of h; found
+// is false when h has no such key.
+func parseEntries(h *hive.Hive, e *emitter) (n int, found bool, err error) {
+	root := h.Key(amcacheKey)
 	if root == nil {
-		return 0, false, note, nil // a regf hive, but not an Amcache hive
+		return 0, false, nil // a regf hive, but not an Amcache hive
 	}
 	for _, sub := range root.Subkeys() {
 		if err := e.emit(entryToRecord(sub)); err != nil {
-			return n, true, note, err
+			return n, true, err
 		}
 		n++
 	}
-	return n, true, note, nil
+	return n, true, nil
 }
 
 const hiveMagic = "regf"
@@ -310,16 +274,12 @@ var Tool = batch.Tool{
 // Root\InventoryApplicationFile key, so batch discovery picks the Amcache hive
 // out of a tree by content rather than by name.
 func isAmcacheHive(p string) bool {
-	f, err := os.Open(p)
+	h, err := hive.OpenFile(p, "", false)
 	if err != nil {
 		return false
 	}
-	defer f.Close()
-	reg, err := regparser.NewRegistry(f)
-	if err != nil {
-		return false
-	}
-	return reg.OpenKey(amcacheKey) != nil
+	defer h.Close()
+	return h.Key(amcacheKey) != nil
 }
 
 // batchDiscover walks the input tree and keeps every regf hive that holds the
@@ -331,7 +291,7 @@ func batchDiscover(cfg *batch.Config) ([]string, error) {
 	}
 	var items []string
 	for _, p := range files {
-		if looksLikeHive(p) && isAmcacheHive(p) {
+		if looksLikeHive(p) && contain.Keep(func() bool { return isAmcacheHive(p) }) {
 			items = append(items, p)
 		}
 	}
@@ -354,15 +314,12 @@ func batchEmitter(w io.Writer, format string) (*emitter, func() error, error) {
 // batchProcess parses one Amcache hive (replaying sibling .LOG1/.LOG2 into the
 // work dir) into its record file.
 func batchProcess(cfg *batch.Config, item, _ string, w io.Writer) (int, error) {
-	// regparser.RecoverHive writes its recovered copy under os.TempDir(), which
-	// honours $TMPDIR — point it at the work dir for the .LOG replay.
-	os.Setenv("TMPDIR", cfg.WorkDir)
 	e, flush, err := batchEmitter(w, cfg.Format)
 	if err != nil {
 		return 0, err
 	}
 	e.st = cfg.Stamp()
-	n, found, note, err := parseHive(item, e)
+	n, found, note, err := parseHive(item, cfg.WorkDir, e)
 	if err != nil {
 		return n, err
 	}
@@ -394,14 +351,12 @@ func Main(version, contractYML string) {
 		os.Exit(1)
 	}
 
-	// regparser.RecoverHive writes its recovered copy under os.TempDir(), which
-	// honours $TMPDIR — point that at --work-dir so replay lands on a writable
-	// mount (the container rootfs is read-only). Best-effort: if the dir can't be
-	// made, replay will just fail and fall back to the committed hive.
+	// The replay writes its copy to --work-dir, a writable mount (the container
+	// rootfs is read-only). Best-effort: if the dir can't be made, replay will
+	// just fail and fall back to the committed hive.
 	if err := os.MkdirAll(*workDir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "goamcache: work dir %s not usable (%v); .LOG replay will fall back to committed hives\n", *workDir, err)
 	}
-	os.Setenv("TMPDIR", *workDir)
 
 	dirMode := *dir != ""
 	inputs, err := collectInputs(*file, *dir)
@@ -445,7 +400,7 @@ func Main(version, contractYML string) {
 		if dirMode && !looksLikeHive(p) {
 			continue // -d: pick registry hives out of the tree by their regf signature
 		}
-		n, found, note, err := parseHive(p, e)
+		n, found, note, err := parseHive(p, *workDir, e)
 		if err != nil {
 			failed++
 			fmt.Fprintf(os.Stderr, "goamcache: FAILED %s: %v\n", p, err)

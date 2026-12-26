@@ -8,7 +8,8 @@ SID for IdType 3 entries), and the well-known provider GUID tables get
 friendly file names (`ApplicationResourceUsage`, `NetworkDataUsage`,
 `NetworkConnectivityUsage`, `EnergyUsage[LT]`, `AppTimelineProvider`,
 `PushNotifications`); the raw table name stays in every row. ESE DateTime
-columns arrive as RFC3339.
+columns arrive as RFC3339. Values that a damaged page does not hold are left out,
+and stderr says how many pages that concerns.
 
 A sub-tool of [`get-sybers/gowindowlicker`](../README.md), the Windows dozen
 as one binary: run as `gowindowlicker goese` with no further arguments it
